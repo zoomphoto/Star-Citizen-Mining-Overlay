@@ -19,6 +19,8 @@ struct ActiveBindings {
     timed: Option<HotkeyChord>,
     interactive: Option<HotkeyChord>,
     save_waypoint: Option<HotkeyChord>,
+    broadcast_poi: Option<HotkeyChord>,
+    showlocation: Option<HotkeyChord>,
     radar_zoom_in: Option<HotkeyChord>,
     radar_zoom_out: Option<HotkeyChord>,
 }
@@ -61,6 +63,8 @@ impl LinuxHotkeyListener {
             timed: HotkeyText::parse(&settings.hotkey_timed_overlay).ok(),
             interactive: HotkeyText::parse(&settings.hotkey_interactive_overlay).ok(),
             save_waypoint: HotkeyText::parse(&settings.hotkey_save_waypoint).ok(),
+            broadcast_poi: HotkeyText::parse(&settings.hotkey_broadcast_poi).ok(),
+            showlocation: HotkeyText::parse(&settings.hotkey_showlocation).ok(),
             radar_zoom_in: HotkeyText::parse(&settings.hotkey_radar_zoom_in).ok(),
             radar_zoom_out: HotkeyText::parse(&settings.hotkey_radar_zoom_out).ok(),
         }
@@ -157,6 +161,10 @@ impl LinuxHotkeyListener {
                                                         tx.send(HotkeyAction::InteractiveOverlay);
                                                 } else if matches(&guard.save_waypoint) {
                                                     let _ = tx.send(HotkeyAction::SaveWaypoint);
+                                                } else if matches(&guard.broadcast_poi) {
+                                                    let _ = tx.send(HotkeyAction::BroadcastPoi);
+                                                } else if matches(&guard.showlocation) {
+                                                    let _ = tx.send(HotkeyAction::ShowLocation);
                                                 } else if matches(&guard.radar_zoom_in) {
                                                     let _ = tx.send(HotkeyAction::RadarZoomIn);
                                                 } else if matches(&guard.radar_zoom_out) {
@@ -221,6 +229,14 @@ impl LinuxHotkeyListener {
                             .preferred_trigger(Some(
                                 to_xdg_trigger(&settings.hotkey_save_waypoint).as_str(),
                             )),
+                        NewShortcut::new("broadcast-poi", "Create & Broadcast Team POI")
+                            .preferred_trigger(Some(
+                                to_xdg_trigger(&settings.hotkey_broadcast_poi).as_str(),
+                            )),
+                        NewShortcut::new("showlocation", "Capture /showlocation Coordinates")
+                            .preferred_trigger(Some(
+                                to_xdg_trigger(&settings.hotkey_showlocation).as_str(),
+                            )),
                         NewShortcut::new("radar-zoom-in", "Breadcrumb Radar Zoom In")
                             .preferred_trigger(Some(
                                 to_xdg_trigger(&settings.hotkey_radar_zoom_in).as_str(),
@@ -262,6 +278,12 @@ impl LinuxHotkeyListener {
                                 }
                                 "save-waypoint" => {
                                     let _ = tx.send(HotkeyAction::SaveWaypoint);
+                                }
+                                "broadcast-poi" => {
+                                    let _ = tx.send(HotkeyAction::BroadcastPoi);
+                                }
+                                "showlocation" => {
+                                    let _ = tx.send(HotkeyAction::ShowLocation);
                                 }
                                 "radar-zoom-in" => {
                                     let _ = tx.send(HotkeyAction::RadarZoomIn);

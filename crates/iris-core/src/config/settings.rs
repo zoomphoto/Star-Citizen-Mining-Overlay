@@ -1,8 +1,10 @@
 use crate::config::{AtomicFile, HostedConfigUrl, HotkeyText};
+use crate::models::OverlayColor;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureMethod {
@@ -30,6 +32,14 @@ pub enum DarkMode {
     System,
     On,
     Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShowLocationMode {
+    /// Copies `/showlocation` to clipboard (zero synthetic input — 100% EAC-safe).
+    ClipboardHelper,
+    /// Opt-in: sends Enter -> `/showlocation` -> Enter while Star Citizen is focused.
+    AutoType,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +77,8 @@ pub struct AppSettings {
     pub hotkey_timed_overlay: String,
     pub hotkey_interactive_overlay: String,
     pub hotkey_save_waypoint: String,
+    pub hotkey_broadcast_poi: String,
+    pub hotkey_showlocation: String,
     pub hotkey_radar_zoom_in: String,
     pub hotkey_radar_zoom_out: String,
     pub timed_overlay_seconds: i32,
@@ -80,8 +92,19 @@ pub struct AppSettings {
     pub breadcrumbs_screen_cloud: bool,
     pub breadcrumbs_auto_displayinfo: bool,
     pub breadcrumbs_auto_interval_secs: i32,
+    pub showlocation_mode: ShowLocationMode,
+    pub showlocation_toggle_f12: bool,
     pub waypoints_enabled: bool,
     pub waypoints_show_ring_marker: bool,
+    pub team_sync_enabled: bool,
+    pub team_firebase_url: String,
+    pub team_firebase_api_key: String,
+    pub team_room_code: String,
+    pub team_callsign: String,
+    pub team_color: OverlayColor,
+    pub team_warn_on_overlap: bool,
+    pub team_auto_pin_high_priority: bool,
+    pub team_breadcrumb_ttl_hours: i32,
     pub debug_overlay_enabled: bool,
     pub debug_show_candidates: bool,
     /// Linux XDG ScreenCast portal restore token so Bazzite Wayland only prompts once
@@ -119,6 +142,8 @@ impl AppSettings {
     pub const BREADCRUMB_RADAR_SCALES_KM: [i32; 10] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000];
     pub const BREADCRUMB_INTERVAL_MIN_SECS: i32 = 5;
     pub const BREADCRUMB_INTERVAL_MAX_SECS: i32 = 120;
+    pub const TEAM_TTL_MIN_HOURS: i32 = 1;
+    pub const TEAM_TTL_MAX_HOURS: i32 = 48;
     pub const WINDOW_SCALES: [i32; 5] = [100, 110, 125, 150, 175];
 
     pub fn overlay_shown_in_capture(&self) -> bool {
@@ -221,6 +246,8 @@ impl Default for AppSettings {
             hotkey_timed_overlay: "Tab".to_string(),
             hotkey_interactive_overlay: "Shift+0".to_string(),
             hotkey_save_waypoint: "Alt+Shift+P".to_string(),
+            hotkey_broadcast_poi: "Alt+Shift+B".to_string(),
+            hotkey_showlocation: "Alt+Shift+L".to_string(),
             hotkey_radar_zoom_in: "Alt+Shift+[".to_string(),
             hotkey_radar_zoom_out: "Alt+Shift+]".to_string(),
             timed_overlay_seconds: 10,
@@ -233,8 +260,19 @@ impl Default for AppSettings {
             breadcrumbs_screen_cloud: true,
             breadcrumbs_auto_displayinfo: true,
             breadcrumbs_auto_interval_secs: 15,
+            showlocation_mode: ShowLocationMode::ClipboardHelper,
+            showlocation_toggle_f12: false,
             waypoints_enabled: true,
             waypoints_show_ring_marker: true,
+            team_sync_enabled: false,
+            team_firebase_url: String::new(),
+            team_firebase_api_key: String::new(),
+            team_room_code: String::new(),
+            team_callsign: String::new(),
+            team_color: OverlayColor::Green,
+            team_warn_on_overlap: true,
+            team_auto_pin_high_priority: true,
+            team_breadcrumb_ttl_hours: 6,
             debug_overlay_enabled: false,
             debug_show_candidates: false,
             linux_portal_restore_token: String::new(),
@@ -421,6 +459,14 @@ impl AppSettingsToml {
             quote(&HotkeyText::normalize(&settings.hotkey_save_waypoint))
         ));
         out.push_str(&format!(
+            "hotkey_broadcast_poi = {}\n",
+            quote(&HotkeyText::normalize(&settings.hotkey_broadcast_poi))
+        ));
+        out.push_str(&format!(
+            "hotkey_showlocation = {}\n",
+            quote(&HotkeyText::normalize(&settings.hotkey_showlocation))
+        ));
+        out.push_str(&format!(
             "hotkey_radar_zoom_in = {}\n",
             quote(&HotkeyText::normalize(&settings.hotkey_radar_zoom_in))
         ));
@@ -485,12 +531,66 @@ impl AppSettingsToml {
             )
         ));
         out.push_str(&format!(
+            "showlocation_mode = {}\n",
+            quote(showlocation_mode_text(settings.showlocation_mode))
+        ));
+        out.push_str(&format!(
+            "showlocation_toggle_f12 = {}\n",
+            bool_str(settings.showlocation_toggle_f12)
+        ));
+        out.push_str(&format!(
             "waypoints_enabled = {}\n",
             bool_str(settings.waypoints_enabled)
         ));
         out.push_str(&format!(
             "waypoints_show_ring_marker = {}\n",
             bool_str(settings.waypoints_show_ring_marker)
+        ));
+        out.push_str(&format!(
+            "team_sync_enabled = {}\n",
+            bool_str(settings.team_sync_enabled)
+        ));
+        if !settings.team_firebase_url.trim().is_empty() {
+            out.push_str(&format!(
+                "team_firebase_url = {}\n",
+                quote(settings.team_firebase_url.trim())
+            ));
+        }
+        if !settings.team_firebase_api_key.trim().is_empty() {
+            out.push_str(&format!(
+                "team_firebase_api_key = {}\n",
+                quote(settings.team_firebase_api_key.trim())
+            ));
+        }
+        if !settings.team_room_code.trim().is_empty() {
+            out.push_str(&format!(
+                "team_room_code = {}\n",
+                quote(settings.team_room_code.trim())
+            ));
+        }
+        if !settings.team_callsign.trim().is_empty() {
+            out.push_str(&format!(
+                "team_callsign = {}\n",
+                quote(settings.team_callsign.trim())
+            ));
+        }
+        out.push_str(&format!(
+            "team_color = {}\n",
+            quote(settings.team_color.as_str())
+        ));
+        out.push_str(&format!(
+            "team_warn_on_overlap = {}\n",
+            bool_str(settings.team_warn_on_overlap)
+        ));
+        out.push_str(&format!(
+            "team_auto_pin_high_priority = {}\n",
+            bool_str(settings.team_auto_pin_high_priority)
+        ));
+        out.push_str(&format!(
+            "team_breadcrumb_ttl_hours = {}\n",
+            settings
+                .team_breadcrumb_ttl_hours
+                .clamp(AppSettings::TEAM_TTL_MIN_HOURS, AppSettings::TEAM_TTL_MAX_HOURS)
         ));
         out.push_str(&format!(
             "debug_overlay_enabled = {}\n",
@@ -806,6 +906,18 @@ impl AppSettingsToml {
             &defaults.hotkey_save_waypoint,
             &mut warnings,
         );
+        s.hotkey_broadcast_poi = read_hotkey(
+            &root,
+            "hotkey_broadcast_poi",
+            &defaults.hotkey_broadcast_poi,
+            &mut warnings,
+        );
+        s.hotkey_showlocation = read_hotkey(
+            &root,
+            "hotkey_showlocation",
+            &defaults.hotkey_showlocation,
+            &mut warnings,
+        );
         s.hotkey_radar_zoom_in = read_hotkey(
             &root,
             "hotkey_radar_zoom_in",
@@ -889,6 +1001,18 @@ impl AppSettingsToml {
             AppSettings::BREADCRUMB_INTERVAL_MAX_SECS,
             &mut warnings,
         );
+        if let Some(m) = root.get("showlocation_mode").and_then(|v| v.as_str()) {
+            s.showlocation_mode = match m.trim().to_ascii_lowercase().as_str() {
+                "auto_type" | "autotype" => ShowLocationMode::AutoType,
+                _ => ShowLocationMode::ClipboardHelper,
+            };
+        }
+        s.showlocation_toggle_f12 = read_bool(
+            &root,
+            "showlocation_toggle_f12",
+            defaults.showlocation_toggle_f12,
+            &mut warnings,
+        );
         s.waypoints_enabled = read_bool(
             &root,
             "waypoints_enabled",
@@ -899,6 +1023,56 @@ impl AppSettingsToml {
             &root,
             "waypoints_show_ring_marker",
             defaults.waypoints_show_ring_marker,
+            &mut warnings,
+        );
+        s.team_sync_enabled = read_bool(
+            &root,
+            "team_sync_enabled",
+            defaults.team_sync_enabled,
+            &mut warnings,
+        );
+        if let Some(u) = root.get("team_firebase_url").and_then(|v| v.as_str()) {
+            let trimmed = u.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                if trimmed.starts_with("https://") {
+                    s.team_firebase_url = trimmed.to_string();
+                } else {
+                    warnings.push("team_firebase_url: must start with https://.".to_string());
+                }
+            }
+        }
+        if let Some(k) = root.get("team_firebase_api_key").and_then(|v| v.as_str()) {
+            s.team_firebase_api_key = k.trim().to_string();
+        }
+        if let Some(r) = root.get("team_room_code").and_then(|v| v.as_str()) {
+            s.team_room_code = r.trim().to_string();
+        }
+        if let Some(c) = root.get("team_callsign").and_then(|v| v.as_str()) {
+            s.team_callsign = c.trim().chars().take(28).collect();
+        }
+        if let Some(col_str) = root.get("team_color").and_then(|v| v.as_str()) {
+            if let Ok(col) = OverlayColor::from_str(col_str) {
+                s.team_color = col;
+            }
+        }
+        s.team_warn_on_overlap = read_bool(
+            &root,
+            "team_warn_on_overlap",
+            defaults.team_warn_on_overlap,
+            &mut warnings,
+        );
+        s.team_auto_pin_high_priority = read_bool(
+            &root,
+            "team_auto_pin_high_priority",
+            defaults.team_auto_pin_high_priority,
+            &mut warnings,
+        );
+        s.team_breadcrumb_ttl_hours = read_int(
+            &root,
+            "team_breadcrumb_ttl_hours",
+            defaults.team_breadcrumb_ttl_hours,
+            AppSettings::TEAM_TTL_MIN_HOURS,
+            AppSettings::TEAM_TTL_MAX_HOURS,
             &mut warnings,
         );
         s.debug_overlay_enabled = read_bool(
@@ -1018,6 +1192,13 @@ fn dark_mode_text(m: DarkMode) -> &'static str {
         DarkMode::On => "on",
         DarkMode::Off => "off",
         DarkMode::System => "system",
+    }
+}
+
+fn showlocation_mode_text(m: ShowLocationMode) -> &'static str {
+    match m {
+        ShowLocationMode::ClipboardHelper => "clipboard_helper",
+        ShowLocationMode::AutoType => "auto_type",
     }
 }
 

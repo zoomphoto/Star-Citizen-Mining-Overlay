@@ -53,6 +53,8 @@ impl CliOptions {
                 "--timed" => opts.ipc_cmd = Some(IpcCommand::TimedOverlay),
                 "--interactive" => opts.ipc_cmd = Some(IpcCommand::InteractiveOverlay),
                 "--save-poi" => opts.ipc_cmd = Some(IpcCommand::SaveWaypoint),
+                "--broadcast-poi" => opts.ipc_cmd = Some(IpcCommand::BroadcastPoi),
+                "--showlocation" => opts.ipc_cmd = Some(IpcCommand::ShowLocation),
                 "--clear-trail" => opts.ipc_cmd = Some(IpcCommand::ClearBreadcrumbs),
                 "--radar-zoom-in" => opts.ipc_cmd = Some(IpcCommand::RadarZoomIn),
                 "--radar-zoom-out" => opts.ipc_cmd = Some(IpcCommand::RadarZoomOut),
@@ -110,6 +112,8 @@ fn main() -> anyhow::Result<()> {
                --timed         Trigger timed overlay peek (signals running instance)\n  \
                --interactive   Open/close Interactive Citizen Dossier (signals running instance)\n  \
                --save-poi          Save current position as a POI beacon (signals running instance)\n  \
+               --broadcast-poi     Open in-game POI Broadcast form (Name, Priority, Broadcast)\n  \
+               --showlocation      Trigger /showlocation coordinate capture (Clipboard Helper or Auto-Type)\n  \
                --clear-trail       Clear recorded /showlocation mining breadcrumbs (signals running instance)\n  \
                --radar-zoom-in     Zoom breadcrumb radar in one step (e.g. 100 km -> 50 km)\n  \
                --radar-zoom-out    Zoom breadcrumb radar out one step (e.g. 10 km -> 25 km)\n  \
@@ -180,6 +184,8 @@ fn main() -> anyhow::Result<()> {
                 | IpcCommand::TimedOverlay
                 | IpcCommand::InteractiveOverlay
                 | IpcCommand::SaveWaypoint
+                | IpcCommand::BroadcastPoi
+                | IpcCommand::ShowLocation
                 | IpcCommand::ClearBreadcrumbs
                 | IpcCommand::RadarZoomIn
                 | IpcCommand::RadarZoomOut

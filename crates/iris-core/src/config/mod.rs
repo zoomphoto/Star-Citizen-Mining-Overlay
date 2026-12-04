@@ -7,7 +7,7 @@ pub use exclusions::{ExclusionList, HotkeyChord, HotkeyText, SessionExclusions};
 pub use notes::{DossierNote, DossierNotes};
 pub use settings::{
     AppSettings, AppSettingsLoadResult, AppSettingsToml, CaptureMethod, DarkMode, ImportMode,
-    OrgDisplay,
+    OrgDisplay, ShowLocationMode,
 };
 pub use social::{
     AttributeKind, AttributeTarget, ColorRanks, ColorResolver, ConfigLoadResult,

@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use iris_core::config::ColorResolver;
 use iris_core::lookup::RsiNames;
-use iris_core::models::{MatchKind, OrgMembership, OverlayColor};
+use iris_core::models::{MatchKind, OrgMembership, OverlayColor, WaypointPriority};
 use iris_core::overlay::DossierText;
 use iris_core::waypoints::format_distance_m;
 use iris_platform::open_https_url;
@@ -31,6 +31,9 @@ pub struct InteractiveOverlayState {
     was_open: bool,
     new_poi_name: String,
     new_poi_color: OverlayColor,
+    new_poi_priority: WaypointPriority,
+    new_poi_broadcast: bool,
+    focus_poi_name_next: bool,
     editing_poi_id: Option<String>,
     editing_poi_name: String,
 }
@@ -53,6 +56,9 @@ impl InteractiveOverlayState {
             was_open: false,
             new_poi_name: String::new(),
             new_poi_color: OverlayColor::Cyan,
+            new_poi_priority: WaypointPriority::High,
+            new_poi_broadcast: true,
+            focus_poi_name_next: false,
             editing_poi_id: None,
             editing_poi_name: String::new(),
         }
@@ -68,6 +74,11 @@ impl InteractiveOverlayState {
 
         if !self.was_open {
             self.was_open = true;
+            if shared.interactive_focus_poi.swap(false, Ordering::Relaxed) {
+                self.active_view = InteractiveView::Waypoints;
+                self.focus_poi_name_next = true;
+                self.new_poi_broadcast = shared.settings.read().team_sync_enabled;
+            }
             if self.selected_handle.is_none() {
                 if let Some(first) = shared.live_roster.read().first() {
                     self.select_handle(&first.handle, shared);
@@ -75,6 +86,10 @@ impl InteractiveOverlayState {
             } else if let Some(cur) = self.selected_handle.clone() {
                 self.select_handle(&cur, shared);
             }
+        } else if shared.interactive_focus_poi.swap(false, Ordering::Relaxed) {
+            self.active_view = InteractiveView::Waypoints;
+            self.focus_poi_name_next = true;
+            self.new_poi_broadcast = shared.settings.read().team_sync_enabled;
         }
 
         let game = shared.last_game_window.read().clone();
@@ -156,11 +171,12 @@ impl InteractiveOverlayState {
 
     fn render_contents(&mut self, ui: &mut egui::Ui, shared: &Arc<AppSharedState>) {
         let p = ThemePalette::dark();
-        let (hotkey_hint, save_poi_hk) = {
+        let (hotkey_hint, save_poi_hk, broadcast_hk) = {
             let s = shared.settings.read();
             (
                 s.hotkey_interactive_overlay.clone(),
                 s.hotkey_save_waypoint.clone(),
+                s.hotkey_broadcast_poi.clone(),
             )
         };
         let wp_count = shared.waypoints.read().waypoints.len();
@@ -194,8 +210,8 @@ impl InteractiveOverlayState {
             ui.add_space(10.0);
             ui.label(
                 RichText::new(format!(
-                    "Esc / {} closes • {} drops POI",
-                    hotkey_hint, save_poi_hk
+                    "Esc / {} closes • {} quick POI • {} broadcast POI",
+                    hotkey_hint, save_poi_hk, broadcast_hk
                 ))
                 .size(12.0)
                 .color(p.muted),
@@ -268,6 +284,9 @@ impl InteractiveOverlayState {
         let live_fix = shared.last_position_fix.read().clone();
         let store_snap = shared.waypoints.read().clone();
         let active_id = store_snap.active_waypoint_id.clone();
+        let tracked_count = store_snap.tracked_waypoints().len();
+        let team_enabled = shared.settings.read().team_sync_enabled;
+        let team_status = shared.team_status.read().clone();
 
         egui::Frame::none()
             .fill(p.surface.gamma_multiply(0.96))
@@ -277,7 +296,7 @@ impl InteractiveOverlayState {
             .show(ui, |ui| {
                 ui.set_min_height(ui.available_height());
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(quantico_text("SAVED POIs & HUD BEACONS", 16.0, p.accent));
+                    ui.label(quantico_text("SAVED POIs & TEAM BROADCAST", 16.0, p.accent));
                     ui.add_space(12.0);
                     let pos_lbl = if let Some((disp, _key, c)) = &live_fix.body {
                         format!(
@@ -302,18 +321,52 @@ impl InteractiveOverlayState {
                             .size(12.5)
                             .color(if live_fix.has_any() { p.success } else { p.muted }),
                     );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let st_col = if team_status.is_connected() {
+                            p.success
+                        } else {
+                            p.muted
+                        };
+                        ui.label(RichText::new(team_status.label()).size(12.0).color(st_col));
+                    });
                 });
 
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     let resp = ui.add(
                         TextEdit::singleline(&mut self.new_poi_name)
-                            .desired_width(240.0)
-                            .hint_text("New POI name (optional)…"),
+                            .desired_width(220.0)
+                            .hint_text("POI Name (e.g. Quant Rock 42%)…"),
                     );
+                    if self.focus_poi_name_next {
+                        resp.request_focus();
+                        self.focus_poi_name_next = false;
+                    }
                     let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     color_combo(ui, "int_new_poi_col", &mut self.new_poi_color, true);
-                    if ui.button("＋ Save Current Position").clicked() || enter {
+
+                    egui::ComboBox::from_id_salt("int_new_poi_prio")
+                        .width(92.0)
+                        .selected_text(format!("Prio: {}", self.new_poi_priority.as_str()))
+                        .show_ui(ui, |ui| {
+                            for prio in WaypointPriority::ALL {
+                                ui.selectable_value(&mut self.new_poi_priority, prio, prio.as_str());
+                            }
+                        });
+
+                    if team_enabled {
+                        ui.checkbox(&mut self.new_poi_broadcast, "📡 Broadcast")
+                            .on_hover_text(
+                                "Broadcast this POI to your Firebase team room. High-priority POIs auto-pop onto everyone's HUD.",
+                            );
+                    }
+
+                    let submit_label = if team_enabled && self.new_poi_broadcast {
+                        "📡 Save & Broadcast"
+                    } else {
+                        "＋ Save Current Position"
+                    };
+                    if ui.button(submit_label).clicked() || enter {
                         let trimmed = self.new_poi_name.trim().to_string();
                         let opt_name = if trimmed.is_empty() {
                             None
@@ -323,14 +376,19 @@ impl InteractiveOverlayState {
                         let _ = shared.coordinator_tx.send(CoordinatorCommand::SaveWaypoint {
                             name: opt_name,
                             color: Some(self.new_poi_color),
+                            priority: self.new_poi_priority,
+                            broadcast: team_enabled && self.new_poi_broadcast,
                         });
                         self.new_poi_name.clear();
                     }
 
-                    if active_id.is_some() {
+                    if tracked_count > 0 {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("✕ Unload Active Beacon").clicked() {
-                                shared.waypoints.write().set_active(None);
+                            if ui
+                                .button(format!("✕ Unload All ({})", tracked_count))
+                                .clicked()
+                            {
+                                shared.waypoints.write().untrack_all();
                                 shared.save_waypoints();
                             }
                         });
@@ -341,10 +399,13 @@ impl InteractiveOverlayState {
                 ui.separator();
                 ui.add_space(8.0);
 
-                let mut load_id: Option<Option<String>> = None;
+                let mut toggle_track_id: Option<(String, bool)> = None;
+                let mut set_primary_id: Option<String> = None;
                 let mut rename_commit: Option<(String, String)> = None;
                 let mut color_updates: Vec<(String, OverlayColor)> = Vec::new();
-                let mut removals: Vec<String> = Vec::new();
+                let mut priority_updates: Vec<(String, WaypointPriority)> = Vec::new();
+                let mut broadcast_ids: Vec<String> = Vec::new();
+                let mut removals: Vec<(String, bool)> = Vec::new();
 
                 ScrollArea::vertical()
                     .id_salt("interactive_waypoints_scroll")
@@ -358,15 +419,22 @@ impl InteractiveOverlayState {
                             );
                         }
                         for wp in store_snap.waypoints.iter().rev() {
-                            let is_active = active_id.as_deref() == Some(wp.id.as_str());
+                            let is_primary = active_id.as_deref() == Some(wp.id.as_str());
+                            let is_tracked = store_snap.is_tracked(&wp.id);
                             let is_editing = self.editing_poi_id.as_deref() == Some(wp.id.as_str());
                             let c32 = overlay_color32(wp.color);
 
                             egui::Frame::none()
                                 .fill(p.bg.gamma_multiply(0.85))
                                 .stroke(Stroke::new(
-                                    if is_active { 1.5 } else { 1.0 },
-                                    if is_active { c32 } else { p.border },
+                                    if is_primary {
+                                        1.8
+                                    } else if is_tracked {
+                                        1.3
+                                    } else {
+                                        1.0
+                                    },
+                                    if is_tracked { c32 } else { p.border },
                                 ))
                                 .rounding(Rounding::same(6.0))
                                 .inner_margin(Margin::symmetric(12.0, 8.0))
@@ -390,12 +458,32 @@ impl InteractiveOverlayState {
                                                 self.editing_poi_id = None;
                                             }
                                         } else {
+                                            if let Some(badge) = wp.priority.badge() {
+                                                let bcol = if wp.priority == WaypointPriority::High {
+                                                    p.danger
+                                                } else {
+                                                    p.muted
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("[{}]", badge))
+                                                        .strong()
+                                                        .size(12.0)
+                                                        .color(bcol),
+                                                );
+                                            }
                                             ui.label(
                                                 RichText::new(format!("◆ {}", wp.name))
                                                     .strong()
                                                     .size(15.0)
                                                     .color(c32),
                                             );
+                                            if let Some(author) = wp.created_by.as_deref() {
+                                                ui.label(
+                                                    RichText::new(format!("📡 {}", author))
+                                                        .size(11.5)
+                                                        .color(p.accent),
+                                                );
+                                            }
                                             if let Some((d_m, locked)) =
                                                 live_fix.distance_to_waypoint_m(wp)
                                             {
@@ -427,33 +515,80 @@ impl InteractiveOverlayState {
                                                 .small_button(RichText::new("Delete").color(p.danger))
                                                 .clicked()
                                             {
-                                                removals.push(wp.id.clone());
+                                                removals.push((wp.id.clone(), wp.team_shared));
                                             }
                                             if !is_editing && ui.small_button("Rename").clicked() {
                                                 self.editing_poi_id = Some(wp.id.clone());
                                                 self.editing_poi_name = wp.name.clone();
                                             }
+                                            if team_enabled
+                                                && ui
+                                                    .small_button(
+                                                        RichText::new("📡 Broadcast").color(p.accent),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Push this POI to your Firebase team room (High priority auto-pins on everyone's screen)",
+                                                    )
+                                                    .clicked()
+                                            {
+                                                broadcast_ids.push(wp.id.clone());
+                                            }
+                                            let mut prio = wp.priority;
+                                            egui::ComboBox::from_id_salt(("int_wp_prio", &wp.id))
+                                                .width(68.0)
+                                                .selected_text(prio.as_str())
+                                                .show_ui(ui, |ui| {
+                                                    for opt in WaypointPriority::ALL {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut prio,
+                                                                opt,
+                                                                opt.as_str(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            priority_updates
+                                                                .push((wp.id.clone(), prio));
+                                                        }
+                                                    }
+                                                });
                                             let mut col = wp.color;
                                             if color_combo(ui, ("int_wp_col", &wp.id), &mut col, true)
                                             {
                                                 color_updates.push((wp.id.clone(), col));
                                             }
-                                            if is_active {
+                                            if is_tracked && !is_primary {
                                                 if ui
-                                                    .small_button(
-                                                        RichText::new("✓ Active").color(p.success),
-                                                    )
+                                                    .small_button("★ Primary")
+                                                    .on_hover_text("Promote to top compass card")
                                                     .clicked()
                                                 {
-                                                    load_id = Some(None);
+                                                    set_primary_id = Some(wp.id.clone());
+                                                }
+                                            }
+                                            if is_tracked {
+                                                let lbl = if is_primary {
+                                                    "★ Primary"
+                                                } else {
+                                                    "✓ Tracked"
+                                                };
+                                                if ui
+                                                    .small_button(RichText::new(lbl).color(p.success))
+                                                    .on_hover_text("Click to untrack from HUD")
+                                                    .clicked()
+                                                {
+                                                    toggle_track_id = Some((wp.id.clone(), false));
                                                 }
                                             } else if ui
                                                 .small_button(
-                                                    RichText::new("🎯 Load Beacon").color(p.accent),
+                                                    RichText::new("🎯 Track").color(p.accent),
+                                                )
+                                                .on_hover_text(
+                                                    "Track this POI on your HUD (multiple POIs can be tracked simultaneously)",
                                                 )
                                                 .clicked()
                                             {
-                                                load_id = Some(Some(wp.id.clone()));
+                                                toggle_track_id = Some((wp.id.clone(), true));
                                             }
                                         });
                                     });
@@ -463,30 +598,59 @@ impl InteractiveOverlayState {
                     });
 
                 let mut dirty = false;
-                if let Some(target_opt) = load_id {
-                    shared.waypoints.write().set_active(target_opt.as_deref());
-                    dirty = true;
+                if let Some((id, track_on)) = toggle_track_id {
+                    let mut store = shared.waypoints.write();
+                    if track_on {
+                        if store.track_waypoint(&id, false) {
+                            dirty = true;
+                        }
+                    } else if store.untrack_waypoint(&id) {
+                        dirty = true;
+                    }
+                }
+                if let Some(pid) = set_primary_id {
+                    if shared.waypoints.write().track_waypoint(&pid, true) {
+                        dirty = true;
+                    }
                 }
                 if let Some((id, new_name)) = rename_commit {
                     if shared.waypoints.write().rename(&id, &new_name) {
                         dirty = true;
                     }
                 }
-                if !color_updates.is_empty() || !removals.is_empty() {
+                if !color_updates.is_empty()
+                    || !priority_updates.is_empty()
+                    || !removals.is_empty()
+                {
                     let mut store = shared.waypoints.write();
                     for (id, c) in color_updates {
                         if store.set_color(&id, c) {
                             dirty = true;
                         }
                     }
-                    for id in removals {
+                    for (id, pr) in priority_updates {
+                        if store.set_priority(&id, pr) {
+                            dirty = true;
+                        }
+                    }
+                    for (id, was_team) in removals {
                         if store.remove(&id) {
                             dirty = true;
+                        }
+                        if was_team && team_enabled {
+                            let _ = shared
+                                .coordinator_tx
+                                .send(CoordinatorCommand::DeleteTeamPoi(id));
                         }
                     }
                 }
                 if dirty {
                     shared.save_waypoints();
+                }
+                for bid in broadcast_ids {
+                    let _ = shared
+                        .coordinator_tx
+                        .send(CoordinatorCommand::BroadcastExistingPoi(bid));
                 }
             });
     }

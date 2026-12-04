@@ -23,6 +23,8 @@ struct ActiveBindings {
     timed: Option<HotkeyChord>,
     interactive: Option<HotkeyChord>,
     save_waypoint: Option<HotkeyChord>,
+    broadcast_poi: Option<HotkeyChord>,
+    showlocation: Option<HotkeyChord>,
     radar_zoom_in: Option<HotkeyChord>,
     radar_zoom_out: Option<HotkeyChord>,
 }
@@ -90,6 +92,8 @@ impl Win32HotkeyListener {
             timed: HotkeyText::parse(&settings.hotkey_timed_overlay).ok(),
             interactive: HotkeyText::parse(&settings.hotkey_interactive_overlay).ok(),
             save_waypoint: HotkeyText::parse(&settings.hotkey_save_waypoint).ok(),
+            broadcast_poi: HotkeyText::parse(&settings.hotkey_broadcast_poi).ok(),
+            showlocation: HotkeyText::parse(&settings.hotkey_showlocation).ok(),
             radar_zoom_in: HotkeyText::parse(&settings.hotkey_radar_zoom_in).ok(),
             radar_zoom_out: HotkeyText::parse(&settings.hotkey_radar_zoom_out).ok(),
         }
@@ -172,6 +176,10 @@ unsafe extern "system" fn low_level_kbd_proc(
                             let _ = state.tx.send(HotkeyAction::InteractiveOverlay);
                         } else if matches(&guard.save_waypoint) {
                             let _ = state.tx.send(HotkeyAction::SaveWaypoint);
+                        } else if matches(&guard.broadcast_poi) {
+                            let _ = state.tx.send(HotkeyAction::BroadcastPoi);
+                        } else if matches(&guard.showlocation) {
+                            let _ = state.tx.send(HotkeyAction::ShowLocation);
                         } else if matches(&guard.radar_zoom_in) {
                             let _ = state.tx.send(HotkeyAction::RadarZoomIn);
                         } else if matches(&guard.radar_zoom_out) {

@@ -1,5 +1,8 @@
 use crate::config::AtomicFile;
-use crate::models::{BreadcrumbOverlayInfo, BreadcrumbRenderPoint, ProximityZone};
+use crate::models::{
+    BreadcrumbOverlayInfo, BreadcrumbRenderPoint, OverlayColor, ProximityZone,
+    TeamBreadcrumbRenderTrail,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -507,6 +510,16 @@ pub struct BreadcrumbPoint {
     pub local_coord: Option<SpaceCoord>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TeamTrailInput<'a> {
+    pub member_id: &'a str,
+    pub name: &'a str,
+    pub color: OverlayColor,
+    pub live_root: Option<SpaceCoord>,
+    pub live_body: Option<(&'a str, SpaceCoord)>,
+    pub points: &'a [BreadcrumbPoint],
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BreadcrumbProximity {
     pub zone: ProximityZone,
@@ -1004,7 +1017,11 @@ impl BreadcrumbTrail {
             heading_rad: prox.heading_rad,
             show_screen_cloud,
             points: render_points,
+            team_trails: Vec::new(),
             active_waypoint: None,
+            waypoint_pins: Vec::new(),
+            team_badge: None,
+            visited_by: None,
         })
     }
 
@@ -1146,8 +1163,236 @@ impl BreadcrumbTrail {
             heading_rad: prox.heading_rad,
             show_screen_cloud,
             points: render_points,
+            team_trails: Vec::new(),
             active_waypoint: None,
+            waypoint_pins: Vec::new(),
+            team_badge: None,
+            visited_by: None,
         })
+    }
+
+    /// Builds the render-ready overlay state incorporating both our local trail AND all active
+    /// teammates' trails (projected into the active planetary ENU or solar-system Root frame),
+    /// plus optional overlap proximity warnings when entering an area swept by a teammate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_overlay_info_with_team(
+        &self,
+        visited_radius_km: f64,
+        radar_range_km: f64,
+        show_screen_cloud: bool,
+        live_root: Option<SpaceCoord>,
+        live_body: Option<(&str, SpaceCoord)>,
+        teammates: &[TeamTrailInput<'_>],
+        warn_on_team_overlap: bool,
+        team_member_total: usize,
+        now: DateTime<Utc>,
+    ) -> Option<BreadcrumbOverlayInfo> {
+        let mut info = self.build_overlay_info_dual(
+            visited_radius_km,
+            radar_range_km,
+            show_screen_cloud,
+            live_root,
+            live_body,
+            now,
+        )?;
+
+        if team_member_total > 0 {
+            info.team_badge = Some(format!("TEAM {}", team_member_total));
+        }
+        if teammates.is_empty() {
+            return Some(info);
+        }
+
+        let radius = visited_radius_km.max(0.5);
+        let approach_radius = radius * Self::APPROACHING_MULTIPLIER;
+        let max_planar_km = (info.radar_range_km * 2.5).max(250.0);
+
+        let center_root = live_root.or_else(|| self.points.last().map(|p| p.coord));
+        let enu = live_body.and_then(|(_, bpos)| planetary_enu_basis(bpos));
+
+        let mut best_team_hit: Option<(&str, f64, i64, ProximityZone)> = None;
+        let mut total_team_pts = 0usize;
+
+        for tm in teammates {
+            let mut render_pts = Vec::new();
+
+            if let Some((zone_key, body_pos)) = live_body {
+                for pt in tm.points {
+                    let (Some(pz), Some(pc)) = (pt.local_zone.as_deref(), pt.local_coord) else {
+                        continue;
+                    };
+                    if !zones_match(pz, zone_key) {
+                        continue;
+                    }
+                    total_team_pts += 1;
+                    let d_km_3d = body_pos.distance_km(&pc);
+                    if warn_on_team_overlap {
+                        let z = if d_km_3d <= radius {
+                            ProximityZone::Visited
+                        } else if d_km_3d <= approach_radius {
+                            ProximityZone::Approaching
+                        } else {
+                            ProximityZone::Clear
+                        };
+                        if z != ProximityZone::Clear
+                            && best_team_hit
+                                .map(|(_, best_d, _, _)| d_km_3d < best_d)
+                                .unwrap_or(true)
+                        {
+                            let age_s = (now - pt.recorded_at).num_seconds().max(0);
+                            best_team_hit = Some((tm.name, d_km_3d, age_s, z));
+                        }
+                    }
+
+                    let d_m = [pc.x - body_pos.x, pc.y - body_pos.y, pc.z - body_pos.z];
+                    let (dx_km, dy_km, dz_km) = if let Some((east, north, up)) = enu {
+                        (
+                            (d_m[0] * east[0] + d_m[1] * east[1] + d_m[2] * east[2]) / 1000.0,
+                            (d_m[0] * north[0] + d_m[1] * north[1] + d_m[2] * north[2]) / 1000.0,
+                            (d_m[0] * up[0] + d_m[1] * up[1] + d_m[2] * up[2]) / 1000.0,
+                        )
+                    } else {
+                        (d_m[0] / 1000.0, d_m[1] / 1000.0, d_m[2] / 1000.0)
+                    };
+                    if (dx_km * dx_km + dy_km * dy_km).sqrt() <= max_planar_km {
+                        let age_mins = ((now - pt.recorded_at).num_seconds().max(0) / 60) as u32;
+                        render_pts.push(BreadcrumbRenderPoint {
+                            id: pt.id,
+                            dx_km,
+                            dy_km,
+                            dz_km,
+                            age_mins,
+                            is_current: false,
+                        });
+                    }
+                }
+
+                let live_pos_km = tm.live_body.and_then(|(tz, tc)| {
+                    if !zones_match(tz, zone_key) {
+                        return None;
+                    }
+                    let d_m = [tc.x - body_pos.x, tc.y - body_pos.y, tc.z - body_pos.z];
+                    let (dx_km, dy_km) = if let Some((east, north, _)) = enu {
+                        (
+                            (d_m[0] * east[0] + d_m[1] * east[1] + d_m[2] * east[2]) / 1000.0,
+                            (d_m[0] * north[0] + d_m[1] * north[1] + d_m[2] * north[2]) / 1000.0,
+                        )
+                    } else {
+                        (d_m[0] / 1000.0, d_m[1] / 1000.0)
+                    };
+                    if (dx_km * dx_km + dy_km * dy_km).sqrt() <= max_planar_km {
+                        Some((dx_km, dy_km))
+                    } else {
+                        None
+                    }
+                });
+
+                if !render_pts.is_empty() || live_pos_km.is_some() {
+                    info.team_trails.push(TeamBreadcrumbRenderTrail {
+                        member_id: tm.member_id.to_string(),
+                        name: tm.name.to_string(),
+                        color: tm.color,
+                        points: render_pts,
+                        live_pos_km,
+                    });
+                }
+            } else if let Some(c_root) = center_root {
+                for pt in tm.points {
+                    total_team_pts += 1;
+                    let d_km_3d = c_root.distance_km(&pt.coord);
+                    if warn_on_team_overlap {
+                        let z = if d_km_3d <= radius {
+                            ProximityZone::Visited
+                        } else if d_km_3d <= approach_radius {
+                            ProximityZone::Approaching
+                        } else {
+                            ProximityZone::Clear
+                        };
+                        if z != ProximityZone::Clear
+                            && best_team_hit
+                                .map(|(_, best_d, _, _)| d_km_3d < best_d)
+                                .unwrap_or(true)
+                        {
+                            let age_s = (now - pt.recorded_at).num_seconds().max(0);
+                            best_team_hit = Some((tm.name, d_km_3d, age_s, z));
+                        }
+                    }
+
+                    let dx_km = (pt.coord.x - c_root.x) / 1000.0;
+                    let dy_km = (pt.coord.y - c_root.y) / 1000.0;
+                    let dz_km = (pt.coord.z - c_root.z) / 1000.0;
+                    if (dx_km * dx_km + dy_km * dy_km).sqrt() <= max_planar_km {
+                        let age_mins = ((now - pt.recorded_at).num_seconds().max(0) / 60) as u32;
+                        render_pts.push(BreadcrumbRenderPoint {
+                            id: pt.id,
+                            dx_km,
+                            dy_km,
+                            dz_km,
+                            age_mins,
+                            is_current: false,
+                        });
+                    }
+                }
+
+                let live_pos_km = tm.live_root.and_then(|tr| {
+                    let dx_km = (tr.x - c_root.x) / 1000.0;
+                    let dy_km = (tr.y - c_root.y) / 1000.0;
+                    if (dx_km * dx_km + dy_km * dy_km).sqrt() <= max_planar_km {
+                        Some((dx_km, dy_km))
+                    } else {
+                        None
+                    }
+                });
+
+                if !render_pts.is_empty() || live_pos_km.is_some() {
+                    info.team_trails.push(TeamBreadcrumbRenderTrail {
+                        member_id: tm.member_id.to_string(),
+                        name: tm.name.to_string(),
+                        color: tm.color,
+                        points: render_pts,
+                        live_pos_km,
+                    });
+                }
+            }
+        }
+
+        if let Some((who, dist_km, age_s, tm_zone)) = best_team_hit {
+            let should_take_over = match (info.zone, tm_zone) {
+                (ProximityZone::Clear, ProximityZone::Approaching | ProximityZone::Visited) => true,
+                (ProximityZone::Approaching, ProximityZone::Visited) => true,
+                _ => false,
+            };
+            if should_take_over {
+                info.zone = tm_zone;
+                info.visited_by = Some(who.to_string());
+                let age = format_age(age_s);
+                info.headline = match tm_zone {
+                    ProximityZone::Visited => {
+                        format!(
+                            "VISITED BY {} - {:.1} km ({})",
+                            who.to_ascii_uppercase(),
+                            dist_km,
+                            age
+                        )
+                    }
+                    ProximityZone::Approaching => {
+                        format!(
+                            "NEAR {} TRAIL - {:.1} km ({})",
+                            who.to_ascii_uppercase(),
+                            dist_km,
+                            age
+                        )
+                    }
+                    ProximityZone::Clear => info.headline,
+                };
+            }
+        }
+
+        if total_team_pts > 0 {
+            info.subline = format!("{}  |  Team +{} pts", info.subline, total_team_pts);
+        }
+
+        Some(info)
     }
 
     pub fn toast_text(point: &BreadcrumbPoint, prox: &BreadcrumbProximity) -> String {

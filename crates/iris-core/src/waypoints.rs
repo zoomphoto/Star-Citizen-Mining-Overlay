@@ -1,6 +1,6 @@
 use crate::breadcrumbs::{normalize_zone_key, planetary_enu_basis, zones_match, SpaceCoord};
 use crate::config::AtomicFile;
-use crate::models::{OverlayColor, WaypointOverlayInfo};
+use crate::models::{OverlayColor, WaypointOverlayInfo, WaypointPriority};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -36,6 +36,12 @@ pub struct Waypoint {
     pub notes: Option<String>,
     #[serde(default = "default_waypoint_color")]
     pub color: OverlayColor,
+    #[serde(default)]
+    pub priority: WaypointPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub team_shared: bool,
     pub created_at: DateTime<Utc>,
 }
 
@@ -67,7 +73,16 @@ impl LivePositionFix {
     }
 }
 
-/// Persistent collection of saved POIs plus the currently loaded/active beacon id.
+/// Outcome of merging an incoming Firebase Team POI into the local `WaypointStore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamPoiMergeOutcome {
+    Unchanged,
+    Updated,
+    Added,
+    AutoPinnedHigh,
+}
+
+/// Persistent collection of saved POIs plus the currently loaded/active & multi-tracked beacon ids.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaypointStore {
     #[serde(default = "WaypointStore::default_schema_version")]
@@ -76,6 +91,12 @@ pub struct WaypointStore {
     pub next_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_waypoint_id: Option<String>,
+    /// Additional simultaneously tracked POIs (shown via HUD ring markers & stacked HUD pills).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracked_waypoint_ids: Vec<String>,
+    /// Team POI ids explicitly dismissed/untracked by the user so High-Priority auto-pin won't re-pop them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_team_poi_ids: Vec<String>,
     #[serde(default)]
     pub waypoints: Vec<Waypoint>,
 }
@@ -86,6 +107,8 @@ impl Default for WaypointStore {
             schema_version: Self::SCHEMA_VERSION,
             next_seq: 1,
             active_waypoint_id: None,
+            tracked_waypoint_ids: Vec::new(),
+            dismissed_team_poi_ids: Vec::new(),
             waypoints: Vec::new(),
         }
     }
@@ -112,10 +135,18 @@ impl WaypointStore {
         if store.next_seq == 0 {
             store.next_seq = (store.waypoints.len() as u64) + 1;
         }
-        // Clear dangling active id if it was manually removed from JSON
+        // Clear dangling active/tracked ids if they were manually removed from JSON
         if let Some(active_id) = store.active_waypoint_id.as_deref() {
             if !store.waypoints.iter().any(|w| w.id == active_id) {
                 store.active_waypoint_id = None;
+            }
+        }
+        store
+            .tracked_waypoint_ids
+            .retain(|tid| store.waypoints.iter().any(|w| w.id == *tid));
+        if let Some(active_id) = store.active_waypoint_id.clone() {
+            if !store.tracked_waypoint_ids.iter().any(|t| t == &active_id) {
+                store.tracked_waypoint_ids.insert(0, active_id);
             }
         }
         store
@@ -186,9 +217,37 @@ impl WaypointStore {
             local_zone,
             notes: trimmed_notes,
             color: color.unwrap_or_else(default_waypoint_color),
+            priority: WaypointPriority::Normal,
+            created_by: None,
+            team_shared: false,
             created_at: now,
         };
         self.waypoints.push(wp.clone());
+        wp
+    }
+
+    /// Saves a new POI with explicit priority and optional team creator metadata.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_point_full(
+        &mut self,
+        coord: SpaceCoord,
+        local_body: Option<(String, SpaceCoord)>,
+        name: Option<String>,
+        zone: Option<String>,
+        notes: Option<String>,
+        color: Option<OverlayColor>,
+        priority: WaypointPriority,
+        created_by: Option<String>,
+        team_shared: bool,
+        now: DateTime<Utc>,
+    ) -> Waypoint {
+        let mut wp = self.add_point_with_local(coord, local_body, name, zone, notes, color, now);
+        wp.priority = priority;
+        wp.created_by = created_by.filter(|s| !s.trim().is_empty());
+        wp.team_shared = team_shared;
+        if let Some(last) = self.waypoints.last_mut() {
+            *last = wp.clone();
+        }
         wp
     }
 
@@ -206,26 +265,194 @@ impl WaypointStore {
     }
 
     pub fn active(&self) -> Option<&Waypoint> {
-        let id = self.active_waypoint_id.as_deref()?;
-        self.waypoints.iter().find(|w| w.id == id)
+        if let Some(id) = self.active_waypoint_id.as_deref() {
+            if let Some(wp) = self.waypoints.iter().find(|w| w.id == id) {
+                return Some(wp);
+            }
+        }
+        self.tracked_waypoint_ids
+            .first()
+            .and_then(|id| self.waypoints.iter().find(|w| w.id == *id))
+    }
+
+    /// Returns all currently tracked POIs (primary active beacon first, followed by remaining
+    /// simultaneously tracked / High-Priority pinned POIs).
+    pub fn tracked_waypoints(&self) -> Vec<&Waypoint> {
+        let mut out: Vec<&Waypoint> = Vec::new();
+        if let Some(active_id) = self.active_waypoint_id.as_deref() {
+            if let Some(wp) = self.waypoints.iter().find(|w| w.id == active_id) {
+                out.push(wp);
+            }
+        }
+        for tid in &self.tracked_waypoint_ids {
+            if out.iter().any(|w| w.id == *tid) {
+                continue;
+            }
+            if let Some(wp) = self.waypoints.iter().find(|w| w.id == *tid) {
+                out.push(wp);
+            }
+        }
+        out
+    }
+
+    pub fn is_tracked(&self, id: &str) -> bool {
+        self.active_waypoint_id.as_deref() == Some(id)
+            || self.tracked_waypoint_ids.iter().any(|t| t == id)
     }
 
     pub fn set_active(&mut self, id: Option<&str>) -> bool {
         match id {
             None => {
-                let changed = self.active_waypoint_id.is_some();
+                let changed =
+                    self.active_waypoint_id.is_some() || !self.tracked_waypoint_ids.is_empty();
                 self.active_waypoint_id = None;
+                self.tracked_waypoint_ids.clear();
                 changed
             }
             Some(target_id) => {
                 if self.waypoints.iter().any(|w| w.id == target_id) {
-                    let changed = self.active_waypoint_id.as_deref() != Some(target_id);
+                    let prev_active = self.active_waypoint_id.as_deref() == Some(target_id);
+                    let was_tracked = self.tracked_waypoint_ids.iter().any(|t| t == target_id);
                     self.active_waypoint_id = Some(target_id.to_string());
-                    changed
+                    if !was_tracked {
+                        self.tracked_waypoint_ids.insert(0, target_id.to_string());
+                    }
+                    self.dismissed_team_poi_ids.retain(|d| d != target_id);
+                    !prev_active || !was_tracked
                 } else {
                     false
                 }
             }
+        }
+    }
+
+    /// Pins a waypoint onto the HUD alongside any already-tracked POIs.
+    /// If `make_primary` is true or no primary beacon is active yet, makes it the primary compass card.
+    pub fn track_waypoint(&mut self, id: &str, make_primary: bool) -> bool {
+        if !self.waypoints.iter().any(|w| w.id == id) {
+            return false;
+        }
+        let mut changed = false;
+        if !self.tracked_waypoint_ids.iter().any(|t| t == id) {
+            self.tracked_waypoint_ids.push(id.to_string());
+            changed = true;
+        }
+        if make_primary || self.active_waypoint_id.is_none() {
+            if self.active_waypoint_id.as_deref() != Some(id) {
+                self.active_waypoint_id = Some(id.to_string());
+                changed = true;
+            }
+        }
+        self.dismissed_team_poi_ids.retain(|d| d != id);
+        changed
+    }
+
+    /// Removes a single waypoint from HUD tracking (promoting the next tracked POI to primary if needed).
+    /// For team-shared POIs, records it as dismissed so incoming High-Priority sync won't re-pin it.
+    pub fn untrack_waypoint(&mut self, id: &str) -> bool {
+        let was_tracked = self.is_tracked(id);
+        if !was_tracked {
+            return false;
+        }
+        self.tracked_waypoint_ids.retain(|t| t != id);
+        if self.active_waypoint_id.as_deref() == Some(id) {
+            self.active_waypoint_id = self.tracked_waypoint_ids.first().cloned();
+        }
+        let is_team = self
+            .waypoints
+            .iter()
+            .find(|w| w.id == id)
+            .is_some_and(|w| w.team_shared);
+        if is_team && !self.dismissed_team_poi_ids.iter().any(|d| d == id) {
+            self.dismissed_team_poi_ids.push(id.to_string());
+            if self.dismissed_team_poi_ids.len() > 256 {
+                let excess = self.dismissed_team_poi_ids.len() - 256;
+                self.dismissed_team_poi_ids.drain(0..excess);
+            }
+        }
+        true
+    }
+
+    pub fn untrack_all(&mut self) -> bool {
+        if self.active_waypoint_id.is_none() && self.tracked_waypoint_ids.is_empty() {
+            return false;
+        }
+        let team_ids: Vec<String> = self
+            .tracked_waypoints()
+            .into_iter()
+            .filter(|w| w.team_shared)
+            .map(|w| w.id.clone())
+            .collect();
+        for tid in team_ids {
+            if !self.dismissed_team_poi_ids.iter().any(|d| d == &tid) {
+                self.dismissed_team_poi_ids.push(tid);
+            }
+        }
+        self.active_waypoint_id = None;
+        self.tracked_waypoint_ids.clear();
+        true
+    }
+
+    pub fn set_priority(&mut self, id: &str, priority: WaypointPriority) -> bool {
+        if let Some(wp) = self.waypoints.iter_mut().find(|w| w.id == id) {
+            if wp.priority != priority {
+                wp.priority = priority;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn mark_team_shared(&mut self, id: &str, callsign: &str) -> Option<Waypoint> {
+        let wp = self.waypoints.iter_mut().find(|w| w.id == id)?;
+        wp.team_shared = true;
+        if wp.created_by.as_deref().unwrap_or("").trim().is_empty() {
+            wp.created_by = Some(callsign.to_string());
+        }
+        Some(wp.clone())
+    }
+
+    /// Merges an incoming team POI from Firebase RTDB. Automatically pins it onto the HUD
+    /// when `wp.priority == WaypointPriority::High && auto_pin_high` and the user hasn't dismissed it.
+    pub fn upsert_team_poi(
+        &mut self,
+        incoming: Waypoint,
+        auto_pin_high: bool,
+    ) -> TeamPoiMergeOutcome {
+        let is_dismissed = self
+            .dismissed_team_poi_ids
+            .iter()
+            .any(|d| d == &incoming.id);
+        let id = incoming.id.clone();
+        let is_high = incoming.priority == WaypointPriority::High;
+
+        if let Some(existing) = self.waypoints.iter_mut().find(|w| w.id == id) {
+            if *existing == incoming {
+                return TeamPoiMergeOutcome::Unchanged;
+            }
+            let escalated_to_high =
+                existing.priority != WaypointPriority::High && incoming.priority == WaypointPriority::High;
+            *existing = incoming;
+            if escalated_to_high && auto_pin_high {
+                self.dismissed_team_poi_ids.retain(|d| d != &id);
+                self.track_waypoint(&id, true);
+                return TeamPoiMergeOutcome::AutoPinnedHigh;
+            }
+            return TeamPoiMergeOutcome::Updated;
+        }
+
+        self.waypoints.push(incoming);
+        if is_high && auto_pin_high && !is_dismissed {
+            // Auto-pin High-Priority team POIs right onto everyone's HUD!
+            // If nothing is primary yet (or if another non-high POI is primary), make it primary.
+            let promote_primary = self
+                .active()
+                .map(|cur| cur.priority != WaypointPriority::High)
+                .unwrap_or(true);
+            self.track_waypoint(&id, promote_primary);
+            TeamPoiMergeOutcome::AutoPinnedHigh
+        } else {
+            TeamPoiMergeOutcome::Added
         }
     }
 
@@ -271,8 +498,9 @@ impl WaypointStore {
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.waypoints.len();
         self.waypoints.retain(|w| w.id != id);
+        self.tracked_waypoint_ids.retain(|t| t != id);
         if self.active_waypoint_id.as_deref() == Some(id) {
-            self.active_waypoint_id = None;
+            self.active_waypoint_id = self.tracked_waypoint_ids.first().cloned();
         }
         self.waypoints.len() != before
     }
@@ -495,6 +723,8 @@ impl WaypointGuidance {
                 waypoint_id: wp.id.clone(),
                 name: wp.name.clone(),
                 color: wp.color,
+                priority: wp.priority,
+                created_by: wp.created_by.clone(),
                 has_position_fix: false,
                 arrived: false,
                 distance_m: 0.0,
@@ -654,12 +884,19 @@ impl WaypointGuidance {
         if let Some(ref zl) = zone_lock {
             parts.push(format!("ZONE {}", zl.to_ascii_uppercase()));
         }
+        if let Some(ref author) = wp.created_by {
+            if !author.trim().is_empty() {
+                parts.push(format!("BY {}", author.trim().to_ascii_uppercase()));
+            }
+        }
         let subline = parts.join("  |  ");
 
         WaypointOverlayInfo {
             waypoint_id: wp.id.clone(),
             name: wp.name.clone(),
             color: wp.color,
+            priority: wp.priority,
+            created_by: wp.created_by.clone(),
             has_position_fix: true,
             arrived,
             distance_m: dist_m,

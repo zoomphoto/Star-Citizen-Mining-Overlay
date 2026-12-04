@@ -7,7 +7,7 @@ use crate::models::{
     BracketItem, BreadcrumbOverlayInfo, BreadcrumbRenderPoint, BreadcrumbWaypointPin, ColorMatch,
     DebugBoxKind, DebugCandidateBox, DebugOverlayInfo, DebugStatusLevel, MatchKind, OrgMembership,
     OverlayColor, OverlayModel, PanelEntry, PanelOrgs, PixelRect, ProximityZone,
-    WaypointOverlayInfo,
+    TeamBreadcrumbRenderTrail, WaypointOverlayInfo, WaypointPriority,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1039,6 +1039,7 @@ impl TestOverlayBuilder {
                     debug_info: None,
                     breadcrumb_info: None,
                     waypoint_info: None,
+                    extra_waypoints: Vec::new(),
                 }
             }
             TestOverlayPart::Boundary => OverlayModel {
@@ -1055,6 +1056,7 @@ impl TestOverlayBuilder {
                 debug_info: None,
                 breadcrumb_info: None,
                 waypoint_info: None,
+                extra_waypoints: Vec::new(),
             },
             TestOverlayPart::DebugHud => {
                 let show_cands = settings.map(|s| s.debug_show_candidates).unwrap_or(false);
@@ -1106,6 +1108,7 @@ impl TestOverlayBuilder {
                     }),
                     breadcrumb_info: None,
                     waypoint_info: None,
+                    extra_waypoints: Vec::new(),
                 }
             }
             TestOverlayPart::Breadcrumbs => {
@@ -1116,6 +1119,15 @@ impl TestOverlayBuilder {
                     .map(|s| s.effective_breadcrumb_radar_km())
                     .unwrap_or_else(|| (radius * 3.0).max(10.0));
                 let show_cloud = settings.map(|s| s.breadcrumbs_screen_cloud).unwrap_or(true);
+                let pin = BreadcrumbWaypointPin {
+                    name: "Quant Cluster Alpha".to_string(),
+                    dx_km: 7.4,
+                    dy_km: 6.6,
+                    color: OverlayColor::Red,
+                    priority: WaypointPriority::High,
+                    is_active: true,
+                    created_by: Some("Alice".to_string()),
+                };
                 OverlayModel {
                     window_width: screen_width as i32,
                     window_height: screen_height as i32,
@@ -1131,17 +1143,47 @@ impl TestOverlayBuilder {
                     breadcrumb_info: Some(BreadcrumbOverlayInfo {
                         zone: ProximityZone::Visited,
                         headline: "VISITED CLOUD - 2.1 km from #3 (14m ago)".to_string(),
-                        subline: format!("6 pts  |  Cloud {:.0} km  |  dZ +0.2 km", radius),
+                        subline: format!("6 pts  |  Cloud {:.0} km  |  Team +3 pts", radius),
                         visited_radius_km: radius,
                         radar_range_km,
                         heading_rad: Some(0.65),
                         show_screen_cloud: show_cloud,
-                        active_waypoint: Some(BreadcrumbWaypointPin {
-                            name: "Quant Cluster Alpha".to_string(),
-                            dx_km: 7.4,
-                            dy_km: 6.6,
-                            color: OverlayColor::Cyan,
-                        }),
+                        active_waypoint: Some(pin.clone()),
+                        waypoint_pins: vec![pin],
+                        team_badge: Some("TEAM 3".to_string()),
+                        visited_by: None,
+                        team_trails: vec![TeamBreadcrumbRenderTrail {
+                            member_id: "preview_alice".to_string(),
+                            name: "Alice".to_string(),
+                            color: OverlayColor::Green,
+                            live_pos_km: Some((-6.0, 7.2)),
+                            points: vec![
+                                BreadcrumbRenderPoint {
+                                    id: 101,
+                                    dx_km: -10.5,
+                                    dy_km: 3.5,
+                                    dz_km: 0.0,
+                                    age_mins: 12,
+                                    is_current: false,
+                                },
+                                BreadcrumbRenderPoint {
+                                    id: 102,
+                                    dx_km: -8.0,
+                                    dy_km: 5.5,
+                                    dz_km: 0.0,
+                                    age_mins: 6,
+                                    is_current: false,
+                                },
+                                BreadcrumbRenderPoint {
+                                    id: 103,
+                                    dx_km: -6.0,
+                                    dy_km: 7.2,
+                                    dz_km: 0.0,
+                                    age_mins: 1,
+                                    is_current: false,
+                                },
+                            ],
+                        }],
                         points: vec![
                             BreadcrumbRenderPoint {
                                 id: 1,
@@ -1194,6 +1236,7 @@ impl TestOverlayBuilder {
                         ],
                     }),
                     waypoint_info: None,
+                    extra_waypoints: Vec::new(),
                 }
             }
             TestOverlayPart::Waypoint => {
@@ -1217,13 +1260,16 @@ impl TestOverlayBuilder {
                         waypoint_id: "preview".to_string(),
                         name: "Quant Cluster Alpha".to_string(),
                         color: OverlayColor::Cyan,
+                        priority: WaypointPriority::High,
+                        created_by: Some("Alice".to_string()),
                         has_position_fix: true,
                         arrived: false,
                         distance_m: 9_900.0,
                         distance_text: "9.9 km".to_string(),
                         steering_text: "RIGHT 28°".to_string(),
                         vertical_text: "UP +420 m".to_string(),
-                        subline: "RIGHT 28°  |  UP +420 m  |  ETA 0:46  |  ZONE PYRO6".to_string(),
+                        subline: "RIGHT 28°  |  UP +420 m  |  ETA 0:46  |  ZONE PYRO6  |  BY ALICE"
+                            .to_string(),
                         rel_yaw_rad: Some(-28.0_f64.to_radians()),
                         dz_m: 420.0,
                         world_bearing_deg: 62.0,
@@ -1231,6 +1277,26 @@ impl TestOverlayBuilder {
                         zone_lock: Some("pyro6".to_string()),
                         show_ring_marker: show_ring,
                     }),
+                    extra_waypoints: vec![WaypointOverlayInfo {
+                        waypoint_id: "preview2".to_string(),
+                        name: "Rally Point Bravo".to_string(),
+                        color: OverlayColor::Yellow,
+                        priority: WaypointPriority::Normal,
+                        created_by: Some("Bob".to_string()),
+                        has_position_fix: true,
+                        arrived: false,
+                        distance_m: 4_200.0,
+                        distance_text: "4.2 km".to_string(),
+                        steering_text: "LEFT 45°".to_string(),
+                        vertical_text: "LEVEL".to_string(),
+                        subline: "LEFT 45°  |  LEVEL  |  BY BOB".to_string(),
+                        rel_yaw_rad: Some(45.0_f64.to_radians()),
+                        dz_m: 10.0,
+                        world_bearing_deg: 315.0,
+                        closing_mps: None,
+                        zone_lock: Some("pyro6".to_string()),
+                        show_ring_marker: show_ring,
+                    }],
                 }
             }
         }

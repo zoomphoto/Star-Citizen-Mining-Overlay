@@ -1,8 +1,8 @@
 use crate::config::settings::AppSettings;
 use crate::mining::reader::MiningSettings;
 use crate::models::{
-    BreadcrumbOverlayInfo, DebugBoxKind, DebugOverlayInfo, MiningLabelItem, OverlayModel,
-    PixelRect, ProximityZone, WaypointOverlayInfo,
+    BreadcrumbOverlayInfo, BreadcrumbWaypointPin, DebugBoxKind, DebugOverlayInfo, MiningLabelItem,
+    OverlayModel, PixelRect, ProximityZone, WaypointOverlayInfo, WaypointPriority,
 };
 use crate::overlay::metrics::{BracketMetrics, BracketRasterizer};
 use crate::overlay::panel::{PanelLayout, PanelLayoutResult};
@@ -54,6 +54,15 @@ struct WaypointHudLayout {
     pad_y: f64,
     top_row_h: f64,
     sub_row_h: f64,
+    ring_marker: Option<WaypointRingMarkerLayout>,
+}
+
+struct ExtraWaypointLayout {
+    card_rect: Option<PixelRect>,
+    scale: f64,
+    pad_x: f64,
+    text_px: f32,
+    dist_px: f32,
     ring_marker: Option<WaypointRingMarkerLayout>,
 }
 
@@ -242,6 +251,34 @@ impl SoftwareOverlayPainter {
             layout
         });
 
+        let mut stacked_bottom = waypoint_layout
+            .as_ref()
+            .map(|wl| wl.card_rect.bottom())
+            .or(top_banner_bottom);
+        let mut extra_wp_layouts: Vec<ExtraWaypointLayout> =
+            Vec::with_capacity(model.extra_waypoints.len());
+        let mut used_ring_angles: Vec<f64> = Vec::new();
+        if let Some(wp) = model.waypoint_info.as_ref() {
+            if let Some(y) = wp.rel_yaw_rad {
+                used_ring_angles.push(y);
+            }
+        }
+        for (idx, ewp) in model.extra_waypoints.iter().enumerate() {
+            let layout = Self::compute_extra_waypoint_layout(
+                ewp,
+                idx,
+                screen_w,
+                screen_h,
+                stacked_bottom,
+                &mut used_ring_angles,
+            );
+            if let Some(cr) = layout.card_rect {
+                stacked_bottom = Some(cr.bottom());
+            }
+            Self::draw_extra_waypoint_vectors(pixmap, ewp, &layout);
+            extra_wp_layouts.push(layout);
+        }
+
         let center_toast_layout = model.center_toast.as_deref().map(|msg| {
             let scale = (screen_h / BracketMetrics::REFERENCE_SCREEN_HEIGHT).clamp(0.75, 2.25);
             let font_px = (14.5 * scale) as f32;
@@ -250,10 +287,8 @@ impl SoftwareOverlayPainter {
             let pad_y = 7.0 * scale;
             let bw = ((tw as f64) + 2.0 * pad_x).clamp(240.0 * scale, screen_w * 0.65);
             let bh = (font_px as f64) * 1.35 + 2.0 * pad_y;
-            let anchor_y = waypoint_layout
-                .as_ref()
-                .map(|wl| wl.card_rect.bottom() + 10.0 * scale)
-                .or_else(|| top_banner_bottom.map(|b| b + 10.0 * scale))
+            let anchor_y = stacked_bottom
+                .map(|b| b + 10.0 * scale)
                 .unwrap_or_else(|| (84.0 * scale).max(screen_h * 0.075));
             let rect = PixelRect::new(((screen_w - bw) * 0.5).round(), anchor_y.round(), bw.ceil(), bh.ceil());
             let rad = 7.0 * scale;
@@ -343,6 +378,10 @@ impl SoftwareOverlayPainter {
 
         if let (Some(wp), Some(layout)) = (model.waypoint_info.as_ref(), waypoint_layout.as_ref()) {
             Self::draw_waypoint_text(bgra, w, h, wp, layout);
+        }
+
+        for (ewp, layout) in model.extra_waypoints.iter().zip(extra_wp_layouts.iter()) {
+            Self::draw_extra_waypoint_text(bgra, w, h, ewp, layout);
         }
 
         if let (Some(msg), Some((rect, font_px, pad_x, pad_y))) =
@@ -1211,6 +1250,164 @@ impl SoftwareOverlayPainter {
             }
         }
 
+        // 3b. Teammates' breadcrumb corridors, clouds, trails, and live ship pips (distinct colors!)
+        for tm in &bc.team_trails {
+            let (tr, tg, tb) = tm.color.rgb();
+            let s = layout.scale as f32;
+
+            if tm.points.len() >= 2 {
+                let mut t_pb = PathBuilder::new();
+                let mut started = false;
+                let mut prev_xy: Option<(f32, f32)> = None;
+                let mut has_seg = false;
+                for pt in &tm.points {
+                    let px = (cx + pt.dx_km * px_per_km) as f32;
+                    let py = (cy - pt.dy_km * px_per_km) as f32;
+                    if !started {
+                        t_pb.move_to(px, py);
+                        prev_xy = Some((px, py));
+                        started = true;
+                    } else if let Some((lx, ly)) = prev_xy {
+                        if (px - lx).hypot(py - ly) >= 1.0 {
+                            t_pb.line_to(px, py);
+                            prev_xy = Some((px, py));
+                            has_seg = true;
+                        }
+                    }
+                }
+                if has_seg {
+                    if let Some(tpath) = t_pb.finish() {
+                        let mut outer_p = Paint::default();
+                        outer_p.set_color_rgba8(tr, tg, tb, 32);
+                        outer_p.anti_alias = true;
+                        let outer_w = (cloud_radius_px * 1.35)
+                            .clamp(3.5 * s, (r_rect.height as f32) * 0.40);
+                        let outer_stroke = Stroke {
+                            width: outer_w,
+                            line_cap: tiny_skia::LineCap::Round,
+                            line_join: tiny_skia::LineJoin::Round,
+                            ..Stroke::default()
+                        };
+                        pixmap.stroke_path(
+                            &tpath,
+                            &outer_p,
+                            &outer_stroke,
+                            Transform::identity(),
+                            radar_mask.as_ref(),
+                        );
+
+                        let mut mid_p = Paint::default();
+                        mid_p.set_color_rgba8(tr, tg, tb, 54);
+                        mid_p.anti_alias = true;
+                        let mid_w = (cloud_radius_px * 0.65)
+                            .clamp(2.2 * s, (r_rect.height as f32) * 0.22);
+                        let mid_stroke = Stroke {
+                            width: mid_w,
+                            line_cap: tiny_skia::LineCap::Round,
+                            line_join: tiny_skia::LineJoin::Round,
+                            ..Stroke::default()
+                        };
+                        pixmap.stroke_path(
+                            &tpath,
+                            &mid_p,
+                            &mid_stroke,
+                            Transform::identity(),
+                            radar_mask.as_ref(),
+                        );
+
+                        let mut line_p = Paint::default();
+                        line_p.set_color_rgba8(tr, tg, tb, 0xCC);
+                        line_p.anti_alias = true;
+                        let line_stroke = Stroke {
+                            width: (1.35 * s).max(1.0),
+                            line_cap: tiny_skia::LineCap::Round,
+                            line_join: tiny_skia::LineJoin::Round,
+                            ..Stroke::default()
+                        };
+                        pixmap.stroke_path(
+                            &tpath,
+                            &line_p,
+                            &line_stroke,
+                            Transform::identity(),
+                            radar_mask.as_ref(),
+                        );
+                    }
+                }
+            }
+
+            // Radial clouds & dots for teammate points
+            let tm_dot_r = (2.3 * layout.scale).max(1.8) as f32;
+            for pt in &tm.points {
+                let px = (cx + pt.dx_km * px_per_km) as f32;
+                let py = (cy - pt.dy_km * px_per_km) as f32;
+                let center = Point::from_xy(px, py);
+                let stops = vec![
+                    GradientStop::new(0.0, Color::from_rgba8(tr, tg, tb, 52)),
+                    GradientStop::new(0.55, Color::from_rgba8(tr, tg, tb, 20)),
+                    GradientStop::new(1.0, Color::from_rgba8(tr, tg, tb, 0)),
+                ];
+                if let Some(shader) = RadialGradient::new(
+                    center,
+                    center,
+                    cloud_radius_px,
+                    stops,
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                ) {
+                    let mut paint = Paint::default();
+                    paint.shader = shader;
+                    paint.anti_alias = true;
+                    pixmap.fill_path(
+                        &radar_clip_path,
+                        &paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+
+                if (px as f64) >= r_rect.x + 2.0
+                    && (px as f64) <= r_rect.right() - 2.0
+                    && (py as f64) >= r_rect.y + 2.0
+                    && (py as f64) <= r_rect.bottom() - 2.0
+                {
+                    if let Some(dot) = PathBuilder::from_circle(px, py, tm_dot_r) {
+                        let mut dp = Paint::default();
+                        dp.set_color_rgba8(tr, tg, tb, 0xE6);
+                        dp.anti_alias = true;
+                        pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+                    }
+                }
+            }
+
+            // Live teammate ship pip (square with dark outline)
+            if let Some((lx_km, ly_km)) = tm.live_pos_km {
+                let px = cx + lx_km * px_per_km;
+                let py = cy - ly_km * px_per_km;
+                if px >= r_rect.x + 4.0
+                    && px <= r_rect.right() - 4.0
+                    && py >= r_rect.y + 4.0
+                    && py <= r_rect.bottom() - 4.0
+                {
+                    let sr = (3.8 * layout.scale).max(3.0);
+                    let pip_rect = PixelRect::new(px - sr, py - sr, sr * 2.0, sr * 2.0);
+                    Self::draw_rounded_box(
+                        pixmap,
+                        pip_rect,
+                        1.5 * layout.scale,
+                        Color::from_rgba8(tr, tg, tb, 0xFF),
+                    );
+                    Self::stroke_rounded_box(
+                        pixmap,
+                        pip_rect,
+                        1.5 * layout.scale,
+                        Color::from_rgba8(0x0A, 0x0A, 0x0F, 0xF0),
+                        (1.2 * s).max(1.0),
+                    );
+                }
+            }
+        }
+
         // 4. Subtle crosshair & range rings (1x visited radius and 2x visited radius)
         let mut grid_paint = Paint::default();
         grid_paint.set_color_rgba8(0x90, 0xA4, 0xB8, 0x30);
@@ -1322,8 +1519,13 @@ impl SoftwareOverlayPainter {
             }
         }
 
-        // Active waypoint beacon diamond + guide line on 2D radar
-        if let Some(pin) = &bc.active_waypoint {
+        // Waypoint / Team POI pins on 2D radar (supports multiple POIs + High-Priority halos!)
+        let pins_to_draw: Vec<&BreadcrumbWaypointPin> = if !bc.waypoint_pins.is_empty() {
+            bc.waypoint_pins.iter().collect()
+        } else {
+            bc.active_waypoint.iter().collect()
+        };
+        for pin in pins_to_draw {
             let (pr, pg, pb) = pin.color.rgb();
             let raw_x = cx + pin.dx_km * px_per_km;
             let raw_y = cy - pin.dy_km * px_per_km;
@@ -1333,10 +1535,15 @@ impl SoftwareOverlayPainter {
             let min_y = r_rect.y + inset;
             let max_y = r_rect.bottom() - inset;
 
-            // Clamp vector onto radar viewport border if waypoint is beyond local zoom
+            let off_radar = raw_x < min_x || raw_x > max_x || raw_y < min_y || raw_y > max_y;
+            let clamp_edge = pin.is_active || pin.priority == WaypointPriority::High;
+            if off_radar && !clamp_edge {
+                continue;
+            }
+
             let mut px = raw_x;
             let mut py = raw_y;
-            if px < min_x || px > max_x || py < min_y || py > max_y {
+            if off_radar {
                 let vx = raw_x - cx;
                 let vy = raw_y - cy;
                 let mut t = 1.0f64;
@@ -1355,27 +1562,47 @@ impl SoftwareOverlayPainter {
                 py = cy + vy * t;
             }
 
-            let mut guide_pb = PathBuilder::new();
-            guide_pb.move_to(cx as f32, cy as f32);
-            guide_pb.line_to(px as f32, py as f32);
-            if let Some(gpath) = guide_pb.finish() {
-                let mut gp = Paint::default();
-                gp.set_color_rgba8(pr, pg, pb, 0x99);
-                gp.anti_alias = true;
-                let gstroke = Stroke {
-                    width: (1.4 * layout.scale).max(1.0) as f32,
-                    ..Stroke::default()
-                };
-                pixmap.stroke_path(
-                    &gpath,
-                    &gp,
-                    &gstroke,
-                    Transform::identity(),
-                    radar_mask.as_ref(),
-                );
+            if pin.is_active {
+                let mut guide_pb = PathBuilder::new();
+                guide_pb.move_to(cx as f32, cy as f32);
+                guide_pb.line_to(px as f32, py as f32);
+                if let Some(gpath) = guide_pb.finish() {
+                    let mut gp = Paint::default();
+                    gp.set_color_rgba8(pr, pg, pb, 0x99);
+                    gp.anti_alias = true;
+                    let gstroke = Stroke {
+                        width: (1.4 * layout.scale).max(1.0) as f32,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(
+                        &gpath,
+                        &gp,
+                        &gstroke,
+                        Transform::identity(),
+                        radar_mask.as_ref(),
+                    );
+                }
             }
 
-            let dr = (5.2 * layout.scale).max(4.0) as f32;
+            let is_high = pin.priority == WaypointPriority::High;
+            if is_high {
+                let halo_r = (8.5 * layout.scale).max(6.5) as f32;
+                if let Some(halo) = PathBuilder::from_circle(px as f32, py as f32, halo_r) {
+                    let mut hp = Paint::default();
+                    hp.set_color_rgba8(pr, pg, pb, 0x50);
+                    hp.anti_alias = true;
+                    pixmap.fill_path(&halo, &hp, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+
+            let dr = (if is_high {
+                6.0
+            } else if pin.is_active {
+                5.2
+            } else {
+                4.2
+            } * layout.scale)
+                .max(3.5) as f32;
             let mut dpb = PathBuilder::new();
             dpb.move_to(px as f32, py as f32 - dr);
             dpb.line_to(px as f32 + dr, py as f32);
@@ -1384,9 +1611,21 @@ impl SoftwareOverlayPainter {
             dpb.close();
             if let Some(dpath) = dpb.finish() {
                 let mut dp = Paint::default();
-                dp.set_color_rgba8(pr, pg, pb, 0xFF);
+                dp.set_color_rgba8(pr, pg, pb, if pin.is_active || is_high { 0xFF } else { 0xCC });
                 dp.anti_alias = true;
                 pixmap.fill_path(&dpath, &dp, FillRule::Winding, Transform::identity(), None);
+            }
+            if is_high {
+                if let Some(core) = PathBuilder::from_circle(
+                    px as f32,
+                    py as f32,
+                    (2.0 * layout.scale).max(1.5) as f32,
+                ) {
+                    let mut cp = Paint::default();
+                    cp.set_color_rgba8(0xFF, 0xFF, 0xFF, 0xFF);
+                    cp.anti_alias = true;
+                    pixmap.fill_path(&core, &cp, FillRule::Winding, Transform::identity(), None);
+                }
             }
         }
 
@@ -1464,6 +1703,26 @@ impl SoftwareOverlayPainter {
             ProximityZone::Approaching => "BREADCRUMB CLOUD  [NEAR]",
             ProximityZone::Visited => "BREADCRUMB CLOUD  [VISITED]",
         };
+        let team_badge_reserve = if let Some(ref tb) = bc.team_badge {
+            let (tw, _) = Self::measure_text(tb, (10.5 * layout.scale) as f32);
+            let tb_w = (tw as f64 + 6.0 * layout.scale).min(header_w * 0.35);
+            Self::draw_outlined_text_rgb(
+                bgra,
+                w,
+                h,
+                tb,
+                layout.card_rect.right() - layout.pad_x - tb_w,
+                layout.card_rect.y + layout.pad_y,
+                tb_w,
+                layout.header_h,
+                (10.5 * layout.scale) as f32,
+                false,
+                (0x2E, 0xE6, 0x5A),
+            );
+            tb_w + 6.0 * layout.scale
+        } else {
+            0.0
+        };
         Self::draw_outlined_text_rgb(
             bgra,
             w,
@@ -1471,12 +1730,52 @@ impl SoftwareOverlayPainter {
             badge,
             layout.card_rect.x + layout.pad_x,
             layout.card_rect.y + layout.pad_y,
-            header_w,
+            (header_w - team_badge_reserve).max(40.0),
             layout.header_h,
             layout.header_px,
             false,
             (zr, zg, zb),
         );
+
+        // Compact teammate callsign tags on the radar for active live positions
+        let r_rect = layout.radar_rect;
+        let max_extent_km = if bc.radar_range_km > 0.0 {
+            bc.radar_range_km.clamp(0.5, 5_000.0)
+        } else {
+            (bc.visited_radius_km * 3.0).max(10.0)
+        };
+        let max_r = (r_rect.width * 0.5).min(r_rect.height * 0.5);
+        let r_cx = r_rect.x + r_rect.width * 0.5;
+        let r_cy = r_rect.y + r_rect.height * 0.5;
+        let px_per_km = max_r / max_extent_km;
+        let tag_px = (9.0 * layout.scale) as f32;
+        for tm in &bc.team_trails {
+            if let Some((lx_km, ly_km)) = tm.live_pos_km {
+                let px = r_cx + lx_km * px_per_km;
+                let py = r_cy - ly_km * px_per_km;
+                if px >= r_rect.x + 6.0
+                    && px <= r_rect.right() - 26.0
+                    && py >= r_rect.y + 6.0
+                    && py <= r_rect.bottom() - 12.0
+                {
+                    let short: String = tm.name.chars().take(8).collect();
+                    let (tr, tg, tb) = tm.color.rgb();
+                    Self::draw_outlined_text_rgb(
+                        bgra,
+                        w,
+                        h,
+                        &short,
+                        px + 5.5 * layout.scale,
+                        py - 6.0 * layout.scale,
+                        56.0 * layout.scale,
+                        12.0 * layout.scale,
+                        tag_px,
+                        false,
+                        (tr, tg, tb),
+                    );
+                }
+            }
+        }
 
         // Crisp radar range readout in the top-right corner of the radar viewport (e.g. "R 100 km")
         let eff_range_km = if bc.radar_range_km > 0.0 {
@@ -1553,7 +1852,12 @@ impl SoftwareOverlayPainter {
         let top_row_h = (dist_px as f64) * 1.25;
         let sub_row_h = (sub_px as f64) * 1.32;
 
-        let (name_w, _) = Self::measure_text(&wp.name, title_px);
+        let display_title = if wp.priority == WaypointPriority::High {
+            format!("[HIGH] {}", wp.name)
+        } else {
+            wp.name.clone()
+        };
+        let (name_w, _) = Self::measure_text(&display_title, title_px);
         let (dist_w, _) = Self::measure_text(&wp.distance_text, dist_px);
         let (sub_w, _) = Self::measure_text(&wp.subline, sub_px);
 
@@ -1607,11 +1911,18 @@ impl SoftwareOverlayPainter {
                 icon_x = icon_x.clamp(margin_x, (screen_w - margin_x).max(margin_x));
                 icon_y = icon_y.clamp(min_top_y, (screen_h - margin_bot).max(min_top_y));
 
-                let short_name = if wp.name.chars().count() > 20 {
-                    let cut: String = wp.name.chars().take(18).collect();
-                    format!("{}..", cut)
-                } else {
-                    wp.name.clone()
+                let short_name = {
+                    let raw = if wp.priority == WaypointPriority::High {
+                        format!("! {}", wp.name)
+                    } else {
+                        wp.name.clone()
+                    };
+                    if raw.chars().count() > 20 {
+                        let cut: String = raw.chars().take(18).collect();
+                        format!("{}..", cut)
+                    } else {
+                        raw
+                    }
                 };
 
                 let dist_line = if wp.dz_m.abs() >= 100.0 {
@@ -1711,8 +2022,8 @@ impl SoftwareOverlayPainter {
             pixmap,
             layout.card_rect,
             card_rad,
-            Color::from_rgba8(cr, cg, cb, 0xD8),
-            (1.5 * s).max(1.0),
+            Color::from_rgba8(cr, cg, cb, if wp.priority == WaypointPriority::High { 0xF8 } else { 0xD8 }),
+            (if wp.priority == WaypointPriority::High { 2.2 } else { 1.5 } * s).max(1.0),
         );
 
         // 2. Rotating 360° Directional Compass Dial on card left
@@ -1946,11 +2257,16 @@ impl SoftwareOverlayPainter {
         let name_max_w = (layout.text_w - dist_box_w - 10.0 * layout.scale).max(40.0);
 
         // POI Name (left of top row)
+        let display_title = if wp.priority == WaypointPriority::High {
+            format!("[HIGH] {}", wp.name)
+        } else {
+            wp.name.clone()
+        };
         Self::draw_outlined_text_rgb(
             bgra,
             w,
             h,
-            &wp.name,
+            &display_title,
             layout.text_x,
             top_y,
             name_max_w,
@@ -1999,6 +2315,329 @@ impl SoftwareOverlayPainter {
         // Floating HUD Directional Ring Marker text
         if let Some(rm) = &layout.ring_marker {
             let inner_w = (rm.pill_rect.width - 2.0 * rm.pad_x).max(24.0);
+            Self::draw_outlined_text_rgb(
+                bgra,
+                w,
+                h,
+                &rm.short_name,
+                rm.pill_rect.x + rm.pad_x,
+                rm.pill_rect.y + rm.pad_y,
+                inner_w,
+                rm.line_h,
+                rm.name_px,
+                true,
+                (cr, cg, cb),
+            );
+            Self::draw_outlined_text_rgb(
+                bgra,
+                w,
+                h,
+                &rm.dist_line,
+                rm.pill_rect.x + rm.pad_x,
+                rm.pill_rect.y + rm.pad_y + rm.line_h,
+                inner_w,
+                rm.line_h,
+                rm.dist_px,
+                true,
+                (255, 255, 255),
+            );
+        }
+    }
+
+    fn compute_extra_waypoint_layout(
+        wp: &WaypointOverlayInfo,
+        idx: usize,
+        screen_w: f64,
+        screen_h: f64,
+        prev_bottom: Option<f64>,
+        used_ring_angles: &mut Vec<f64>,
+    ) -> ExtraWaypointLayout {
+        let scale = (screen_h / BracketMetrics::REFERENCE_SCREEN_HEIGHT).clamp(0.75, 2.25);
+        let pad_x = 10.0 * scale;
+        let text_px = (12.0 * scale) as f32;
+        let dist_px = (13.0 * scale) as f32;
+
+        // Show up to 3 compact stacked pills below the primary waypoint card
+        let card_rect = if idx < 3 {
+            let card_w = (360.0 * scale).min((screen_w * 0.44).max(220.0)).ceil();
+            let card_h = (28.0 * scale).ceil();
+            let card_x = ((screen_w - card_w) * 0.5).round();
+            let card_y = prev_bottom
+                .map(|b| (b + 5.0 * scale).round())
+                .unwrap_or_else(|| (84.0 * scale).max(screen_h * 0.075).round());
+            Some(PixelRect::new(card_x, card_y, card_w, card_h))
+        } else {
+            None
+        };
+
+        let ring_marker = if wp.show_ring_marker {
+            wp.rel_yaw_rad.map(|raw_yaw| {
+                // Gently spread ring markers radially if another POI sits in a very similar bearing
+                let overlap_count = used_ring_angles
+                    .iter()
+                    .filter(|&&a| {
+                        let d = (a - raw_yaw).abs();
+                        d < 0.30 || (std::f64::consts::TAU - d).abs() < 0.30
+                    })
+                    .count();
+                used_ring_angles.push(raw_yaw);
+
+                let screen_angle = -raw_yaw;
+                let dir_x = screen_angle.sin();
+                let dir_y = -screen_angle.cos();
+
+                let cx = screen_w * 0.5;
+                let cy = screen_h * 0.5;
+                let radial_boost = 1.0 + (overlap_count as f64) * 0.14;
+                let rx = ((screen_w * 0.29).min(screen_h * 0.46) * radial_boost).min(screen_w * 0.44);
+                let ry = (screen_h * 0.30 * radial_boost).min(screen_h * 0.42);
+
+                let mut icon_x = cx + dir_x * rx;
+                let mut icon_y = cy + dir_y * ry;
+                let min_top_y = card_rect
+                    .map(|r| r.bottom() + 26.0 * scale)
+                    .or_else(|| prev_bottom.map(|b| b + 26.0 * scale))
+                    .unwrap_or(110.0 * scale);
+                let margin_x = 95.0 * scale;
+                let margin_bot = 68.0 * scale;
+                icon_x = icon_x.clamp(margin_x, (screen_w - margin_x).max(margin_x));
+                icon_y = icon_y.clamp(min_top_y, (screen_h - margin_bot).max(min_top_y));
+
+                let short_name = {
+                    let raw = if wp.priority == WaypointPriority::High {
+                        format!("! {}", wp.name)
+                    } else {
+                        wp.name.clone()
+                    };
+                    if raw.chars().count() > 18 {
+                        let cut: String = raw.chars().take(16).collect();
+                        format!("{}..", cut)
+                    } else {
+                        raw
+                    }
+                };
+                let dist_line = wp.distance_text.clone();
+
+                let r_name_px = (11.0 * scale) as f32;
+                let r_dist_px = (12.0 * scale) as f32;
+                let r_line_h = (r_dist_px as f64) * 1.22;
+                let r_pad_x = 7.0 * scale;
+                let r_pad_y = 3.5 * scale;
+                let (nw, _) = Self::measure_text(&short_name, r_name_px);
+                let (dw, _) = Self::measure_text(&dist_line, r_dist_px);
+                let pill_w = ((nw.max(dw) as f64) + 2.0 * r_pad_x)
+                    .clamp(82.0 * scale, 200.0 * scale)
+                    .ceil();
+                let pill_h = (r_pad_y * 2.0 + r_line_h * 2.0).ceil();
+
+                let offset_dist = 20.0 * scale;
+                let mut pill_cx = icon_x - dir_x * (offset_dist + pill_w * 0.45);
+                let pill_cy = icon_y - dir_y * (offset_dist + pill_h * 0.55);
+                if dir_y.abs() > 0.75 {
+                    pill_cx = icon_x;
+                }
+                let pill_x = (pill_cx - pill_w * 0.5).clamp(
+                    12.0 * scale,
+                    (screen_w - pill_w - 12.0 * scale).max(12.0 * scale),
+                );
+                let pill_y = (pill_cy - pill_h * 0.5).clamp(
+                    min_top_y,
+                    (screen_h - pill_h - 12.0 * scale).max(min_top_y),
+                );
+
+                WaypointRingMarkerLayout {
+                    icon_x,
+                    icon_y,
+                    dir_x,
+                    dir_y,
+                    pill_rect: PixelRect::new(pill_x, pill_y, pill_w, pill_h),
+                    name_px: r_name_px,
+                    dist_px: r_dist_px,
+                    line_h: r_line_h,
+                    pad_x: r_pad_x,
+                    pad_y: r_pad_y,
+                    short_name,
+                    dist_line,
+                }
+            })
+        } else {
+            None
+        };
+
+        ExtraWaypointLayout {
+            card_rect,
+            scale,
+            pad_x,
+            text_px,
+            dist_px,
+            ring_marker,
+        }
+    }
+
+    fn draw_extra_waypoint_vectors(
+        pixmap: &mut Pixmap,
+        wp: &WaypointOverlayInfo,
+        layout: &ExtraWaypointLayout,
+    ) {
+        let (cr, cg, cb) = if wp.arrived {
+            (0x2E, 0xE6, 0x5A)
+        } else {
+            wp.color.rgb()
+        };
+        let s = layout.scale as f32;
+
+        if let Some(rect) = layout.card_rect {
+            let rad = 6.0 * layout.scale;
+            Self::draw_rounded_box(
+                pixmap,
+                rect,
+                rad,
+                Color::from_rgba8(0x0B, 0x10, 0x18, 0xD2),
+            );
+            Self::stroke_rounded_box(
+                pixmap,
+                rect,
+                rad,
+                Color::from_rgba8(
+                    cr,
+                    cg,
+                    cb,
+                    if wp.priority == WaypointPriority::High {
+                        0xEE
+                    } else {
+                        0xA8
+                    },
+                ),
+                (if wp.priority == WaypointPriority::High {
+                    1.7
+                } else {
+                    1.15
+                } * s)
+                    .max(1.0),
+            );
+        }
+
+        if let Some(rm) = &layout.ring_marker {
+            let ix = rm.icon_x as f32;
+            let iy = rm.icon_y as f32;
+            let dx = rm.dir_x as f32;
+            let dy = rm.dir_y as f32;
+            let px = -dy;
+            let py = dx;
+
+            let tip_x = ix + dx * (13.0 * s);
+            let tip_y = iy + dy * (13.0 * s);
+            let notch_x = ix - dx * (2.0 * s);
+            let notch_y = iy - dy * (2.0 * s);
+            let wing_b = 7.5 * s;
+            let wing_s = 8.5 * s;
+            let lw_x = ix - dx * wing_b - px * wing_s;
+            let lw_y = iy - dy * wing_b - py * wing_s;
+            let rw_x = ix - dx * wing_b + px * wing_s;
+            let rw_y = iy - dy * wing_b + py * wing_s;
+
+            let mut pb = PathBuilder::new();
+            pb.move_to(tip_x, tip_y);
+            pb.line_to(rw_x, rw_y);
+            pb.line_to(notch_x, notch_y);
+            pb.line_to(lw_x, lw_y);
+            pb.close();
+            if let Some(chev) = pb.finish() {
+                let mut out_p = Paint::default();
+                out_p.set_color_rgba8(0x0A, 0x0A, 0x0F, 0xE6);
+                out_p.anti_alias = true;
+                let out_s = Stroke {
+                    width: (2.6 * s).max(1.8),
+                    line_join: tiny_skia::LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&chev, &out_p, &out_s, Transform::identity(), None);
+
+                let mut fill_p = Paint::default();
+                fill_p.set_color_rgba8(cr, cg, cb, 0xF0);
+                fill_p.anti_alias = true;
+                pixmap.fill_path(&chev, &fill_p, FillRule::Winding, Transform::identity(), None);
+            }
+
+            let pill_rad = 5.0 * layout.scale;
+            Self::draw_rounded_box(
+                pixmap,
+                rm.pill_rect,
+                pill_rad,
+                Color::from_rgba8(0x0B, 0x10, 0x18, 0xCC),
+            );
+            Self::stroke_rounded_box(
+                pixmap,
+                rm.pill_rect,
+                pill_rad,
+                Color::from_rgba8(cr, cg, cb, 0xB4),
+                (1.0 * s).max(1.0),
+            );
+        }
+    }
+
+    fn draw_extra_waypoint_text(
+        bgra: &mut [u8],
+        w: usize,
+        h: usize,
+        wp: &WaypointOverlayInfo,
+        layout: &ExtraWaypointLayout,
+    ) {
+        let (cr, cg, cb) = if wp.arrived {
+            (0x2E, 0xE6, 0x5A)
+        } else {
+            wp.color.rgb()
+        };
+
+        if let Some(rect) = layout.card_rect {
+            let prefix = if wp.priority == WaypointPriority::High {
+                "[HIGH] "
+            } else {
+                ""
+            };
+            let author = wp
+                .created_by
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(|a| format!(" ({})", a.trim()))
+                .unwrap_or_default();
+            let left_txt = format!("{}{}{}", prefix, wp.name, author);
+            let right_txt = format!("{}  {}", wp.steering_text, wp.distance_text);
+
+            let (rw, _) = Self::measure_text(&right_txt, layout.dist_px);
+            let right_w = (rw as f64 + 6.0 * layout.scale).min(rect.width * 0.52);
+            let left_w = (rect.width - 2.0 * layout.pad_x - right_w - 8.0 * layout.scale).max(40.0);
+
+            Self::draw_outlined_text_rgb(
+                bgra,
+                w,
+                h,
+                &left_txt,
+                rect.x + layout.pad_x,
+                rect.y + 2.0 * layout.scale,
+                left_w,
+                rect.height - 4.0 * layout.scale,
+                layout.text_px,
+                false,
+                (cr, cg, cb),
+            );
+            Self::draw_outlined_text_rgb(
+                bgra,
+                w,
+                h,
+                &right_txt,
+                rect.right() - layout.pad_x - right_w,
+                rect.y + 2.0 * layout.scale,
+                right_w,
+                rect.height - 4.0 * layout.scale,
+                layout.dist_px,
+                false,
+                (238, 244, 252),
+            );
+        }
+
+        if let Some(rm) = &layout.ring_marker {
+            let inner_w = (rm.pill_rect.width - 2.0 * rm.pad_x).max(20.0);
             Self::draw_outlined_text_rgb(
                 bgra,
                 w,

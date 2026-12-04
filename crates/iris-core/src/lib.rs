@@ -6,6 +6,7 @@ pub mod mining;
 pub mod models;
 pub mod overlay;
 pub mod pipeline;
+pub mod team;
 pub mod waypoints;
 
 #[cfg(test)]
@@ -1020,6 +1021,214 @@ mod tests {
             );
             let bgra = painter.paint(&model, &preview_settings, 1920, 1080);
             assert!(bgra.chunks_exact(4).any(|px| px[3] > 0));
+            assert!(bgra
+                .chunks_exact(4)
+                .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
+        }
+    }
+
+    #[test]
+    fn team_sync_rtdb_sse_breadcrumbs_and_high_priority_multi_pois() {
+        use crate::breadcrumbs::{BreadcrumbPoint, BreadcrumbTrail, SpaceCoord, TeamTrailInput};
+        use crate::models::{ProximityZone, WaypointPriority};
+        use crate::team::{
+            apply_rtdb_patch, apply_rtdb_put, generate_channel_pin, is_valid_channel_pin,
+            normalize_firebase_url, parse_room_snapshot, sanitize_room_code,
+        };
+        use crate::waypoints::{TeamPoiMergeOutcome, WaypointStore};
+
+        // 0. 4-digit channel PIN validation & generation
+        let pin = generate_channel_pin();
+        assert!(is_valid_channel_pin(&pin), "generated pin '{}' must be 4 digits", pin);
+        assert!(is_valid_channel_pin("0429"));
+        assert!(!is_valid_channel_pin("123"));
+        assert!(!is_valid_channel_pin("12345"));
+        assert!(!is_valid_channel_pin("12a4"));
+        assert_eq!(sanitize_room_code("4829"), Some("4829".to_string()));
+
+        // 1. Settings TOML roundtrip for Team Sync, Broadcast POI, and /showlocation hotkey
+        let mut s = AppSettings::default();
+        assert_eq!(s.hotkey_broadcast_poi, "Alt+Shift+B");
+        assert_eq!(s.hotkey_showlocation, "Alt+Shift+L");
+        assert_eq!(
+            s.showlocation_mode,
+            crate::config::ShowLocationMode::ClipboardHelper
+        );
+        assert!(!s.showlocation_toggle_f12);
+        s.showlocation_mode = crate::config::ShowLocationMode::AutoType;
+        s.showlocation_toggle_f12 = true;
+        s.team_sync_enabled = true;
+        s.team_firebase_url = "https://sc-squad-default-rtdb.firebaseio.com".to_string();
+        s.team_firebase_api_key = "AIzaTestKey123".to_string();
+        s.team_room_code = "pyro-miners-8492".to_string();
+        s.team_callsign = "VanguardOne".to_string();
+        s.team_color = OverlayColor::Magenta;
+        s.team_warn_on_overlap = true;
+        s.team_auto_pin_high_priority = true;
+        s.team_breadcrumb_ttl_hours = 12;
+
+        let rt = AppSettingsToml::read(&AppSettingsToml::write(&s));
+        assert!(rt.is_valid(), "errors: {:?}", rt.errors);
+        assert!(rt.settings.team_sync_enabled);
+        assert_eq!(
+            rt.settings.team_firebase_url,
+            "https://sc-squad-default-rtdb.firebaseio.com"
+        );
+        assert_eq!(rt.settings.team_room_code, "pyro-miners-8492");
+        assert_eq!(rt.settings.team_callsign, "VanguardOne");
+        assert_eq!(rt.settings.team_color, OverlayColor::Magenta);
+        assert_eq!(rt.settings.team_breadcrumb_ttl_hours, 12);
+        assert_eq!(rt.settings.hotkey_broadcast_poi, "Alt+Shift+B");
+        assert_eq!(rt.settings.hotkey_showlocation, "Alt+Shift+L");
+        assert_eq!(
+            rt.settings.showlocation_mode,
+            crate::config::ShowLocationMode::AutoType
+        );
+        assert!(rt.settings.showlocation_toggle_f12);
+
+        // 2. Firebase URL & Room code validation
+        assert_eq!(
+            normalize_firebase_url("https://demo-default-rtdb.firebaseio.com/"),
+            Some("https://demo-default-rtdb.firebaseio.com".to_string())
+        );
+        assert!(normalize_firebase_url("http://insecure.example.com").is_none());
+        assert_eq!(
+            sanitize_room_code("  Pyro Miners 42! "),
+            Some("pyro-miners-42".to_string())
+        );
+        assert!(sanitize_room_code("ab").is_none());
+
+        // 3. Firebase RTDB SSE put & patch tree mirror + snapshot parsing + TTL expiration
+        let now = Utc::now();
+        let fresh_ts = (now - Duration::minutes(10)).timestamp();
+        let expired_ts = (now - Duration::hours(10)).timestamp();
+
+        let mut mirror = serde_json::Value::Null;
+        apply_rtdb_put(
+            &mut mirror,
+            "/",
+            serde_json::json!({
+                "members": {
+                    "m_alice": {
+                        "name": "Alice",
+                        "color": "Green",
+                        "updated_at": fresh_ts,
+                        "pos": { "x": 1000.0, "y": 2000.0, "z": 0.0, "ts": fresh_ts },
+                        "pts": {
+                            "1": { "x": 0.0, "y": 0.0, "z": 0.0, "ts": expired_ts },
+                            "2": { "x": 1000.0, "y": 2000.0, "z": 0.0, "ts": fresh_ts }
+                        }
+                    }
+                },
+                "pois": {}
+            }),
+        );
+        // Simulate multi-path PATCH adding point #3 and broadcasting a High-Priority POI
+        apply_rtdb_patch(
+            &mut mirror,
+            "/members/m_alice",
+            serde_json::json!({
+                "pts/3": { "x": 3000.0, "y": 4000.0, "z": 0.0, "ts": now.timestamp() }
+            }),
+        );
+        apply_rtdb_put(
+            &mut mirror,
+            "/pois/poi-high-1",
+            serde_json::json!({
+                "id": "poi-high-1",
+                "name": "48% Quantainium Cluster",
+                "priority": "High",
+                "color": "Red",
+                "x": 5000.0, "y": 6000.0, "z": 100.0,
+                "by": "Alice",
+                "by_id": "m_alice",
+                "ts": now.timestamp()
+            }),
+        );
+
+        let snap = parse_room_snapshot(&mirror, "m_self", 6, now);
+        assert_eq!(snap.members.len(), 1);
+        assert_eq!(snap.members[0].name, "Alice");
+        assert_eq!(snap.members[0].color, OverlayColor::Green);
+        // Point #1 expired (>6h ago), points #2 and #3 remain!
+        assert_eq!(snap.members[0].points.len(), 2);
+        assert_eq!(snap.pois.len(), 1);
+        assert_eq!(snap.pois[0].priority, WaypointPriority::High);
+        assert_eq!(snap.pois[0].created_by.as_deref(), Some("Alice"));
+
+        // 4. Multi-POI tracking + High-Priority auto-pin + dismiss persistence
+        let mut store = WaypointStore::default();
+        let local_wp = store.add_point(
+            SpaceCoord::new(0.0, 10_000.0, 0.0),
+            Some("My Refuel".to_string()),
+            None,
+            None,
+            Some(OverlayColor::Cyan),
+            now,
+        );
+        assert!(store.track_waypoint(&local_wp.id, true));
+        assert_eq!(store.tracked_waypoints().len(), 1);
+
+        // Incoming High-Priority team POI auto-pins alongside our existing tracked POI!
+        let outcome = store.upsert_team_poi(snap.pois[0].clone(), true);
+        assert_eq!(outcome, TeamPoiMergeOutcome::AutoPinnedHigh);
+        assert_eq!(store.tracked_waypoints().len(), 2);
+        assert_eq!(store.active().unwrap().id, "poi-high-1");
+
+        // Dismissing the team POI removes it from tracked & remembers dismissal on re-sync
+        assert!(store.untrack_waypoint("poi-high-1"));
+        assert_eq!(store.tracked_waypoints().len(), 1);
+        assert_eq!(store.active().unwrap().id, local_wp.id);
+        let resync = store.upsert_team_poi(snap.pois[0].clone(), true);
+        assert_eq!(resync, TeamPoiMergeOutcome::Unchanged);
+        assert!(!store.is_tracked("poi-high-1"));
+
+        // 5. Team Breadcrumb Overlap Warning (`VISITED BY ALICE`) on minimap
+        let my_trail = BreadcrumbTrail::default();
+        let alice_pts = vec![BreadcrumbPoint {
+            id: 2,
+            coord: SpaceCoord::new(1000.0, 2000.0, 0.0),
+            recorded_at: now - Duration::minutes(4),
+            label: None,
+            local_zone: None,
+            local_coord: None,
+        }];
+        let teammates = [TeamTrailInput {
+            member_id: "m_alice",
+            name: "Alice",
+            color: OverlayColor::Green,
+            live_root: Some(SpaceCoord::new(4000.0, 2000.0, 0.0)),
+            live_body: None,
+            points: &alice_pts,
+        }];
+        let bc = my_trail
+            .build_overlay_info_with_team(
+                5.0,
+                25.0,
+                true,
+                Some(SpaceCoord::new(2000.0, 2000.0, 0.0)), // 1.0 km from Alice's breadcrumb!
+                None,
+                &teammates,
+                true,
+                3,
+                now,
+            )
+            .expect("team breadcrumb overlay info");
+        assert_eq!(bc.zone, ProximityZone::Visited);
+        assert_eq!(bc.visited_by.as_deref(), Some("Alice"));
+        assert!(bc.headline.contains("VISITED BY ALICE"));
+        assert_eq!(bc.team_badge.as_deref(), Some("TEAM 3"));
+        assert_eq!(bc.team_trails.len(), 1);
+
+        // 6. Verify SoftwareOverlayPainter renders multi-POI HUD & team minimap cleanly
+        let social = SocialConfig::default();
+        let mut painter = SoftwareOverlayPainter::new();
+        for part in [TestOverlayPart::Breadcrumbs, TestOverlayPart::Waypoint] {
+            let model =
+                TestOverlayBuilder::build(&social, 1920.0, 1080.0, None, part, Some(&s));
+            let bgra = painter.paint(&model, &s, 1920, 1080);
+            let visible = bgra.chunks_exact(4).filter(|px| px[3] > 0).count();
+            assert!(visible > 2000);
             assert!(bgra
                 .chunks_exact(4)
                 .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));

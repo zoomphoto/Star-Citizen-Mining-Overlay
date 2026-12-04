@@ -6,9 +6,12 @@ use iris_core::config::{
     SocialConfigMerger, SocialConfigToml,
 };
 use iris_core::lookup::{CacheDatabase, NotFoundKind, RsiClient, RsiNames, RsiResult};
-use iris_core::models::OverlayColor;
+use iris_core::models::{OverlayColor, WaypointPriority};
 use iris_core::overlay::TestOverlayPart;
 use iris_core::pipeline::RosterEntry;
+use iris_core::team::{
+    load_or_create_member_id, TeamConnectionStatus, TeamSyncClient, TeamSyncConfig,
+};
 use iris_core::waypoints::{LivePositionFix, WaypointStore};
 use iris_platform::GameWindowInfo;
 use parking_lot::{Mutex, RwLock};
@@ -31,7 +34,11 @@ pub enum CoordinatorCommand {
     SaveWaypoint {
         name: Option<String>,
         color: Option<OverlayColor>,
+        priority: WaypointPriority,
+        broadcast: bool,
     },
+    BroadcastExistingPoi(String),
+    DeleteTeamPoi(String),
     WaypointsUpdated,
     ClearBreadcrumbs,
 }
@@ -75,15 +82,20 @@ pub struct AppSharedState {
     pub ui_ctx: Mutex<Option<egui::Context>>,
     pub settings_open: AtomicBool,
     pub interactive_open: AtomicBool,
+    pub interactive_focus_poi: AtomicBool,
     pub quit_requested: AtomicBool,
     pub sync_in_progress: AtomicBool,
     pub refresh_in_progress: AtomicBool,
+    pub team_test_in_progress: AtomicBool,
     pub last_game_window: RwLock<GameWindowInfo>,
     pub live_roster: RwLock<Vec<RosterEntry>>,
     pub live_diagnostics: RwLock<LiveDiagnosticsSnapshot>,
     pub breadcrumb_summary: RwLock<(usize, String)>,
     pub waypoints: RwLock<WaypointStore>,
     pub last_position_fix: RwLock<LivePositionFix>,
+    pub team_member_id: String,
+    pub team_sync: Arc<TeamSyncClient>,
+    pub team_status: RwLock<TeamConnectionStatus>,
     pub status_banner: RwLock<Option<StatusMessage>>,
     pub update_available: RwLock<Option<(String, String)>>,
     pub coordinator_tx: Sender<CoordinatorCommand>,
@@ -102,6 +114,10 @@ impl AppSharedState {
         start_settings_open: bool,
         coordinator_tx: Sender<CoordinatorCommand>,
     ) -> Arc<Self> {
+        let team_member_id = load_or_create_member_id(&paths.data_dir);
+        let initial_team_cfg = build_team_sync_config(&settings, &team_member_id);
+        let team_sync = Arc::new(TeamSyncClient::start(initial_team_cfg));
+        let initial_team_status = team_sync.status();
         Arc::new(Self {
             paths,
             settings: RwLock::new(settings),
@@ -112,19 +128,52 @@ impl AppSharedState {
             ui_ctx: Mutex::new(None),
             settings_open: AtomicBool::new(start_settings_open),
             interactive_open: AtomicBool::new(false),
+            interactive_focus_poi: AtomicBool::new(false),
             quit_requested: AtomicBool::new(false),
             sync_in_progress: AtomicBool::new(false),
             refresh_in_progress: AtomicBool::new(false),
+            team_test_in_progress: AtomicBool::new(false),
             last_game_window: RwLock::new(GameWindowInfo::default()),
             live_roster: RwLock::new(Vec::new()),
             live_diagnostics: RwLock::new(LiveDiagnosticsSnapshot::default()),
             breadcrumb_summary: RwLock::new((0, "No breadcrumbs recorded yet".to_string())),
             waypoints: RwLock::new(waypoints),
             last_position_fix: RwLock::new(LivePositionFix::default()),
+            team_member_id,
+            team_sync,
+            team_status: RwLock::new(initial_team_status),
             status_banner: RwLock::new(None),
             update_available: RwLock::new(None),
             coordinator_tx,
         })
+    }
+
+    pub fn team_config_from_settings(&self) -> TeamSyncConfig {
+        let s = self.settings.read();
+        build_team_sync_config(&s, &self.team_member_id)
+    }
+
+    pub fn spawn_test_team_connection(self: &Arc<Self>) {
+        if self
+            .team_test_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let cfg = self.team_config_from_settings();
+        let shared = Arc::clone(self);
+        thread::Builder::new()
+            .name("sc-overlay-team-test".to_string())
+            .spawn(move || {
+                let res = TeamSyncClient::test_connection(&cfg);
+                shared.team_test_in_progress.store(false, Ordering::SeqCst);
+                match res {
+                    Ok(msg) => shared.set_status(msg, false),
+                    Err(err) => shared.set_status(err, true),
+                }
+            })
+            .ok();
     }
 
     pub fn set_ui_ctx(&self, ctx: egui::Context) {
@@ -571,6 +620,28 @@ impl AppSharedState {
                 }
             })
             .ok();
+    }
+}
+
+pub fn build_team_sync_config(s: &AppSettings, member_id: &str) -> TeamSyncConfig {
+    let custom_url = s.team_firebase_url.trim();
+    let (firebase_url, firebase_api_key) = if !custom_url.is_empty() {
+        (custom_url.to_string(), s.team_firebase_api_key.trim().to_string())
+    } else {
+        (
+            iris_core::team::embedded_firebase_url().to_string(),
+            iris_core::team::embedded_firebase_api_key().to_string(),
+        )
+    };
+    TeamSyncConfig {
+        enabled: s.team_sync_enabled,
+        firebase_url,
+        firebase_api_key,
+        room_code: s.team_room_code.clone(),
+        member_id: member_id.to_string(),
+        callsign: s.team_callsign.clone(),
+        color: s.team_color,
+        breadcrumb_ttl_hours: s.team_breadcrumb_ttl_hours,
     }
 }
 

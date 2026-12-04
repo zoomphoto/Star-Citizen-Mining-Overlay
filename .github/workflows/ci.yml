@@ -28,6 +28,9 @@ jobs:
         run: cargo test --workspace --locked || cargo test --workspace
 
       - name: Build Windows release binary
+        env:
+          SC_OVERLAY_FIREBASE_URL: ${{ secrets.SC_OVERLAY_FIREBASE_URL }}
+          SC_OVERLAY_FIREBASE_API_KEY: ${{ secrets.SC_OVERLAY_FIREBASE_API_KEY }}
         run: cargo build --release --bin sc-overlay
 
       - name: Smoke check CLI flags
@@ -77,6 +80,9 @@ jobs:
         run: cargo test --workspace --locked || cargo test --workspace
 
       - name: Build Linux release binary
+        env:
+          SC_OVERLAY_FIREBASE_URL: ${{ secrets.SC_OVERLAY_FIREBASE_URL }}
+          SC_OVERLAY_FIREBASE_API_KEY: ${{ secrets.SC_OVERLAY_FIREBASE_API_KEY }}
         run: cargo build --release --bin sc-overlay
 
       - name: Smoke check CLI flags

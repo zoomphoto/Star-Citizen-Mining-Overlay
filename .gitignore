@@ -13,6 +13,16 @@
 *.bak
 *.tmp
 
+# Local secrets & Firebase build config (NEVER commit to GitHub!)
+firebase.local.env
+.env
+.env.*
+!.env.example
+!firebase.local.env.example
+google-services.json
+*firebase-adminsdk*.json
+*service-account*.json
+
 # OS / Editor files
 .DS_Store
 Thumbs.db

@@ -48,6 +48,8 @@ pub enum HotkeyAction {
     TimedOverlay,
     InteractiveOverlay,
     SaveWaypoint,
+    BroadcastPoi,
+    ShowLocation,
     RadarZoomIn,
     RadarZoomOut,
 }
@@ -335,6 +337,30 @@ pub fn open_https_url(url: &str) -> anyhow::Result<()> {
 pub fn open_folder_or_file(path: &Path) -> anyhow::Result<()> {
     open::that_detached(path)?;
     Ok(())
+}
+
+/// Copies UTF-8 text onto the OS clipboard (zero synthetic keyboard input).
+pub fn set_clipboard_text(text: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        win32::clipboard::set_clipboard_text(text)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::clipboard::set_clipboard_text(text)
+    }
+}
+
+/// Opt-in helper that types `[F12 ->] Enter -> /showlocation -> Enter [-> F12]` into Star Citizen.
+pub fn trigger_showlocation_autotype(toggle_f12: bool) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        win32::clipboard::trigger_showlocation_autotype(toggle_f12)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::clipboard::trigger_showlocation_autotype(toggle_f12)
+    }
 }
 
 pub(crate) const TRAY_ON_ICO: &[u8] = include_bytes!("../../../assets/tray-on.ico");

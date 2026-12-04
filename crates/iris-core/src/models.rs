@@ -396,6 +396,57 @@ impl ProximityZone {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+pub enum WaypointPriority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl WaypointPriority {
+    pub const ALL: [WaypointPriority; 3] = [
+        WaypointPriority::Low,
+        WaypointPriority::Normal,
+        WaypointPriority::High,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            WaypointPriority::Low => "Low",
+            WaypointPriority::Normal => "Normal",
+            WaypointPriority::High => "High",
+        }
+    }
+
+    pub const fn badge(&self) -> Option<&'static str> {
+        match self {
+            WaypointPriority::High => Some("HIGH"),
+            WaypointPriority::Normal => None,
+            WaypointPriority::Low => Some("LOW"),
+        }
+    }
+}
+
+impl fmt::Display for WaypointPriority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WaypointPriority {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Ok(WaypointPriority::Low),
+            "normal" | "med" | "medium" => Ok(WaypointPriority::Normal),
+            "high" | "urgent" | "critical" => Ok(WaypointPriority::High),
+            _ => Err(format!("Unknown priority \"{}\"", s)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BreadcrumbRenderPoint {
     pub id: u64,
@@ -407,11 +458,28 @@ pub struct BreadcrumbRenderPoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TeamBreadcrumbRenderTrail {
+    pub member_id: String,
+    pub name: String,
+    pub color: OverlayColor,
+    pub points: Vec<BreadcrumbRenderPoint>,
+    /// Live teammate ship position relative to our ship `(dx_km, dy_km)` when recently active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_pos_km: Option<(f64, f64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BreadcrumbWaypointPin {
     pub name: String,
     pub dx_km: f64,
     pub dy_km: f64,
     pub color: OverlayColor,
+    #[serde(default)]
+    pub priority: WaypointPriority,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -426,8 +494,16 @@ pub struct BreadcrumbOverlayInfo {
     pub heading_rad: Option<f64>,
     pub show_screen_cloud: bool,
     pub points: Vec<BreadcrumbRenderPoint>,
+    #[serde(default)]
+    pub team_trails: Vec<TeamBreadcrumbRenderTrail>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_waypoint: Option<BreadcrumbWaypointPin>,
+    #[serde(default)]
+    pub waypoint_pins: Vec<BreadcrumbWaypointPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visited_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -435,6 +511,10 @@ pub struct WaypointOverlayInfo {
     pub waypoint_id: String,
     pub name: String,
     pub color: OverlayColor,
+    #[serde(default)]
+    pub priority: WaypointPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     pub has_position_fix: bool,
     pub arrived: bool,
     pub distance_m: f64,
@@ -473,6 +553,9 @@ pub struct OverlayModel {
     pub debug_info: Option<DebugOverlayInfo>,
     pub breadcrumb_info: Option<BreadcrumbOverlayInfo>,
     pub waypoint_info: Option<WaypointOverlayInfo>,
+    /// Additional simultaneously tracked / auto-pinned High-Priority POIs shown on HUD & ring.
+    #[serde(default)]
+    pub extra_waypoints: Vec<WaypointOverlayInfo>,
 }
 
 impl OverlayModel {
@@ -488,5 +571,6 @@ impl OverlayModel {
             && self.debug_info.is_none()
             && self.breadcrumb_info.is_none()
             && self.waypoint_info.is_none()
+            && self.extra_waypoints.is_empty()
     }
 }

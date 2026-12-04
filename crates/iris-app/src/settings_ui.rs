@@ -6,15 +6,19 @@ use crate::theme::{
 use eframe::egui::{
     self, Align, Key, Layout, Margin, RichText, Rounding, ScrollArea, Slider, Stroke, TextEdit,
 };
-use iris_core::breadcrumbs::SpaceCoord;
+use iris_core::breadcrumbs::{format_age, SpaceCoord};
 use iris_core::config::{
     AppSettings, AttributeKind, AttributeTarget, CaptureMethod, ColorRanks, DarkMode,
     HostedConfigUrl, HotkeyChord, HotkeyText, ImportMode, OrgDisplay, OrgVocabulary,
-    SocialConfigMerger, SocialConfigToml,
+    ShowLocationMode, SocialConfigMerger, SocialConfigToml,
 };
 use iris_core::lookup::RsiNames;
-use iris_core::models::OverlayColor;
+use iris_core::models::{OverlayColor, WaypointPriority};
 use iris_core::overlay::{GameWindowRules, GameWindowState, TestOverlayPart};
+use iris_core::team::{
+    generate_channel_pin, has_embedded_firebase_config, is_valid_channel_pin,
+    normalize_firebase_url, FIREBASE_RULES_ANON_AUTH, FIREBASE_RULES_ROOM_CODE_ONLY,
+};
 use iris_core::waypoints::format_distance_m;
 use iris_platform::{open_folder_or_file, open_https_url};
 use std::fs;
@@ -27,6 +31,7 @@ pub enum SettingsTab {
     Orgs,
     OrgAttribute,
     Waypoints,
+    Team,
     Settings,
 }
 
@@ -37,6 +42,8 @@ enum RecordingHotkey {
     Timed,
     Interactive,
     SaveWaypoint,
+    BroadcastPoi,
+    ShowLocation,
     RadarZoomIn,
     RadarZoomOut,
 }
@@ -51,6 +58,8 @@ pub struct SettingsWindowState {
     org_filter: String,
     new_poi_name: String,
     new_poi_color: OverlayColor,
+    new_poi_priority: WaypointPriority,
+    new_poi_broadcast: bool,
     paste_poi_coords: String,
     poi_filter: String,
     editing_poi_id: Option<String>,
@@ -58,6 +67,11 @@ pub struct SettingsWindowState {
     editing_poi_notes: String,
     hosted_url_draft: String,
     hosted_url_initialized: bool,
+    team_url_draft: String,
+    team_api_key_draft: String,
+    team_room_draft: String,
+    team_callsign_draft: String,
+    team_drafts_initialized: bool,
     recording_hotkey: Option<RecordingHotkey>,
 }
 
@@ -79,6 +93,8 @@ impl SettingsWindowState {
             org_filter: String::new(),
             new_poi_name: String::new(),
             new_poi_color: OverlayColor::Cyan,
+            new_poi_priority: WaypointPriority::Normal,
+            new_poi_broadcast: false,
             paste_poi_coords: String::new(),
             poi_filter: String::new(),
             editing_poi_id: None,
@@ -86,6 +102,11 @@ impl SettingsWindowState {
             editing_poi_notes: String::new(),
             hosted_url_draft: String::new(),
             hosted_url_initialized: false,
+            team_url_draft: String::new(),
+            team_api_key_draft: String::new(),
+            team_room_draft: String::new(),
+            team_callsign_draft: String::new(),
+            team_drafts_initialized: false,
             recording_hotkey: None,
         }
     }
@@ -99,6 +120,15 @@ impl SettingsWindowState {
         if !self.hosted_url_initialized {
             self.hosted_url_draft = shared.settings.read().hosted_config_url.clone();
             self.hosted_url_initialized = true;
+        }
+        if !self.team_drafts_initialized {
+            let s = shared.settings.read();
+            self.team_url_draft = s.team_firebase_url.clone();
+            self.team_api_key_draft = s.team_firebase_api_key.clone();
+            self.team_room_draft = s.team_room_code.clone();
+            self.team_callsign_draft = s.team_callsign.clone();
+            self.new_poi_broadcast = s.team_sync_enabled;
+            self.team_drafts_initialized = true;
         }
 
         // Handle active hotkey recording before standard widgets consume keys
@@ -117,6 +147,7 @@ impl SettingsWindowState {
             SettingsTab::Orgs => self.render_orgs_tab(ui, p, shared),
             SettingsTab::OrgAttribute => self.render_org_attribute_tab(ui, p, shared),
             SettingsTab::Waypoints => self.render_waypoints_tab(ui, p, shared),
+            SettingsTab::Team => self.render_team_tab(ui, p, shared),
             SettingsTab::Settings => self.render_settings_tab(ui, p, shared),
         }
     }
@@ -280,6 +311,7 @@ impl SettingsWindowState {
                         (SettingsTab::Orgs, "[ ] Orgs"),
                         (SettingsTab::OrgAttribute, "< > Org-Attribute"),
                         (SettingsTab::Waypoints, "⌖ POIs / Beacons"),
+                        (SettingsTab::Team, "📡 Team"),
                         (SettingsTab::Settings, "⚙ Settings"),
                     ];
                     for (tab, label) in tabs {
@@ -985,7 +1017,14 @@ impl SettingsWindowState {
         p: &ThemePalette,
         shared: &Arc<AppSharedState>,
     ) {
-        let save_hk = shared.settings.read().hotkey_save_waypoint.clone();
+        let (save_hk, broadcast_hk, team_enabled) = {
+            let s = shared.settings.read();
+            (
+                s.hotkey_save_waypoint.clone(),
+                s.hotkey_broadcast_poi.clone(),
+                s.team_sync_enabled,
+            )
+        };
         let live_fix = shared.last_position_fix.read().clone();
 
         // Top Bar: Current Position + Quick Save + Paste /showlocation + Import/Export
@@ -1033,10 +1072,13 @@ impl SettingsWindowState {
                     ui.label(RichText::new(pos_txt).size(12.5).color(pos_col));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("In-game hotkey: {}", save_hk))
-                                .monospace()
-                                .size(12.0)
-                                .color(p.accent),
+                            RichText::new(format!(
+                                "Hotkeys: {} (quick) • {} (broadcast)",
+                                save_hk, broadcast_hk
+                            ))
+                            .monospace()
+                            .size(11.5)
+                            .color(p.accent),
                         );
                     });
                 });
@@ -1046,15 +1088,36 @@ impl SettingsWindowState {
                     ui.label(RichText::new("POI Name:").color(p.muted));
                     let name_resp = ui.add(
                         TextEdit::singleline(&mut self.new_poi_name)
-                            .desired_width(210.0)
+                            .desired_width(190.0)
                             .hint_text("Optional name (defaults to POI #N)…"),
                     );
                     let enter = name_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
                     color_combo(ui, "new_poi_color", &mut self.new_poi_color, p.is_dark);
 
+                    egui::ComboBox::from_id_salt("new_poi_priority")
+                        .width(88.0)
+                        .selected_text(format!("Prio: {}", self.new_poi_priority.as_str()))
+                        .show_ui(ui, |ui| {
+                            for prio in WaypointPriority::ALL {
+                                ui.selectable_value(&mut self.new_poi_priority, prio, prio.as_str());
+                            }
+                        });
+
+                    if team_enabled {
+                        ui.checkbox(&mut self.new_poi_broadcast, "📡 Broadcast")
+                            .on_hover_text(
+                                "Broadcast to your Firebase team room (High-priority POIs auto-appear on everyone's HUD)",
+                            );
+                    }
+
+                    let save_btn = if team_enabled && self.new_poi_broadcast {
+                        "📡 Save & Broadcast"
+                    } else {
+                        "＋ Save Current Position"
+                    };
                     if ui
-                        .button("＋ Save Current Position")
+                        .button(save_btn)
                         .on_hover_text("Save your current Star Citizen coordinates as a POI beacon")
                         .clicked()
                         || enter
@@ -1068,6 +1131,8 @@ impl SettingsWindowState {
                         let _ = shared.coordinator_tx.send(CoordinatorCommand::SaveWaypoint {
                             name: opt_name,
                             color: Some(self.new_poi_color),
+                            priority: self.new_poi_priority,
+                            broadcast: team_enabled && self.new_poi_broadcast,
                         });
                         self.new_poi_name.clear();
                     }
@@ -1110,16 +1175,31 @@ impl SettingsWindowState {
                             } else {
                                 Some(trimmed)
                             };
-                            let wp = shared.waypoints.write().add_point(
+                            let callsign = if team_enabled && self.new_poi_broadcast {
+                                Some(shared.team_config_from_settings().effective_callsign())
+                            } else {
+                                None
+                            };
+                            let wp = shared.waypoints.write().add_point_full(
                                 coord,
+                                None,
                                 opt_name,
                                 None,
                                 None,
                                 Some(self.new_poi_color),
+                                self.new_poi_priority,
+                                callsign,
+                                team_enabled && self.new_poi_broadcast,
                                 chrono::Utc::now(),
                             );
                             shared.save_waypoints();
-                            shared.set_status(format!("Added POI \"{}\".", wp.name), false);
+                            if team_enabled && self.new_poi_broadcast {
+                                let _ = shared
+                                    .coordinator_tx
+                                    .send(CoordinatorCommand::BroadcastExistingPoi(wp.id.clone()));
+                            } else {
+                                shared.set_status(format!("Added POI \"{}\".", wp.name), false);
+                            }
                             self.paste_poi_coords.clear();
                             self.new_poi_name.clear();
                         } else {
@@ -1150,9 +1230,10 @@ impl SettingsWindowState {
 
         let store_snap = shared.waypoints.read().clone();
         let active_id = store_snap.active_waypoint_id.clone();
+        let tracked_list = store_snap.tracked_waypoints();
 
-        // Active Beacon highlight bar
-        if let Some(active_wp) = store_snap.active() {
+        // Active / Multi-Tracked Beacons highlight bar
+        if let Some(active_wp) = tracked_list.first().copied() {
             let c32 = overlay_color32(active_wp.color);
             let dist_txt = live_fix
                 .distance_to_waypoint_m(active_wp)
@@ -1168,6 +1249,7 @@ impl SettingsWindowState {
                     }
                 })
                 .unwrap_or_else(|| " • Waiting for live position".to_string());
+            let extra_cnt = tracked_list.len().saturating_sub(1);
             egui::Frame::none()
                 .fill(c32.gamma_multiply(0.14))
                 .stroke(Stroke::new(1.2, c32))
@@ -1175,12 +1257,34 @@ impl SettingsWindowState {
                 .inner_margin(Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(quantico_text("ACTIVE BEACON:", 13.0, c32));
+                        ui.label(quantico_text(
+                            if extra_cnt > 0 {
+                                "PRIMARY BEACON:"
+                            } else {
+                                "ACTIVE BEACON:"
+                            },
+                            13.0,
+                            c32,
+                        ));
                         ui.label(RichText::new(&active_wp.name).strong().size(14.0).color(p.text));
+                        if extra_cnt > 0 {
+                            ui.label(
+                                RichText::new(format!("(+{} more tracked on HUD)", extra_cnt))
+                                    .size(12.0)
+                                    .color(p.accent),
+                            );
+                        }
                         ui.label(RichText::new(dist_txt).size(12.5).color(p.muted));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("✕ Unload Beacon").clicked() {
-                                shared.waypoints.write().set_active(None);
+                            if ui
+                                .small_button(if extra_cnt > 0 {
+                                    "✕ Unload All"
+                                } else {
+                                    "✕ Unload Beacon"
+                                })
+                                .clicked()
+                            {
+                                shared.waypoints.write().untrack_all();
                                 shared.save_waypoints();
                             }
                         });
@@ -1219,10 +1323,13 @@ impl SettingsWindowState {
         );
         ui.add_space(4.0);
 
-        let mut load_id: Option<Option<String>> = None;
+        let mut toggle_track_id: Option<(String, bool)> = None;
+        let mut set_primary_id: Option<String> = None;
         let mut color_updates: Vec<(String, OverlayColor)> = Vec::new();
+        let mut priority_updates: Vec<(String, WaypointPriority)> = Vec::new();
+        let mut broadcast_ids: Vec<String> = Vec::new();
         let mut rename_commit: Option<(String, String, String)> = None;
-        let mut removals: Vec<String> = Vec::new();
+        let mut removals: Vec<(String, bool)> = Vec::new();
 
         ScrollArea::vertical()
             .id_salt("waypoints_tab_scroll")
@@ -1236,7 +1343,7 @@ impl SettingsWindowState {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(
-                                    "No POIs saved yet. Press Alt+Shift+P while flying in Star Citizen (with r_DisplayInfo 2/3 or /showlocation) to drop a custom beacon, then load it here for live directional HUD guidance.",
+                                    "No POIs saved yet. Press Alt+Shift+P to quick-drop a POI or Alt+Shift+B to name & broadcast a POI to your team.",
                                 )
                                 .color(p.muted),
                             );
@@ -1244,13 +1351,23 @@ impl SettingsWindowState {
                 }
 
                 for wp in filtered {
-                    let is_active = active_id.as_deref() == Some(wp.id.as_str());
+                    let is_primary = active_id.as_deref() == Some(wp.id.as_str());
+                    let is_tracked = store_snap.is_tracked(&wp.id);
                     let is_editing = self.editing_poi_id.as_deref() == Some(wp.id.as_str());
                     let c32 = overlay_color32(wp.color);
 
                     egui::Frame::none()
                         .fill(p.surface)
-                        .stroke(Stroke::new(if is_active { 1.4 } else { 1.0 }, if is_active { c32 } else { p.border }))
+                        .stroke(Stroke::new(
+                            if is_primary {
+                                1.6
+                            } else if is_tracked {
+                                1.2
+                            } else {
+                                1.0
+                            },
+                            if is_tracked { c32 } else { p.border },
+                        ))
                         .rounding(Rounding::same(6.0))
                         .inner_margin(Margin::symmetric(10.0, 7.0))
                         .show(ui, |ui| {
@@ -1280,12 +1397,32 @@ impl SettingsWindowState {
                                         self.editing_poi_id = None;
                                     }
                                 } else {
+                                    if let Some(badge) = wp.priority.badge() {
+                                        let bcol = if wp.priority == WaypointPriority::High {
+                                            p.danger
+                                        } else {
+                                            p.muted
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("[{}]", badge))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(bcol),
+                                        );
+                                    }
                                     ui.label(
                                         RichText::new(format!("◆ {}", wp.name))
                                             .strong()
                                             .size(14.0)
                                             .color(c32),
                                     );
+                                    if let Some(author) = wp.created_by.as_deref() {
+                                        ui.label(
+                                            RichText::new(format!("📡 {}", author))
+                                                .size(11.0)
+                                                .color(p.accent),
+                                        );
+                                    }
                                     if let Some((d_m, locked)) = live_fix.distance_to_waypoint_m(&wp)
                                     {
                                         let d = format_distance_m(d_m);
@@ -1329,32 +1466,77 @@ impl SettingsWindowState {
                                         .small_button(RichText::new("Delete").color(p.danger))
                                         .clicked()
                                     {
-                                        removals.push(wp.id.clone());
+                                        removals.push((wp.id.clone(), wp.team_shared));
                                     }
-                                    if !is_editing && ui.small_button("✎ Rename").clicked() {
+                                    if !is_editing && ui.small_button("✎").on_hover_text("Rename / Edit Notes").clicked() {
                                         self.editing_poi_id = Some(wp.id.clone());
                                         self.editing_poi_name = wp.name.clone();
                                         self.editing_poi_notes =
                                             wp.notes.clone().unwrap_or_default();
                                     }
+                                    if ui
+                                        .add_enabled(
+                                            team_enabled,
+                                            egui::Button::new(
+                                                RichText::new("📡").color(if team_enabled {
+                                                    p.accent
+                                                } else {
+                                                    p.muted
+                                                }),
+                                            )
+                                            .small(),
+                                        )
+                                        .on_hover_text(if team_enabled {
+                                            "Broadcast this POI to your Firebase team room (High priority auto-pins on everyone's screen)"
+                                        } else {
+                                            "Enable Team Sync in the Team Sync tab to broadcast POIs"
+                                        })
+                                        .clicked()
+                                    {
+                                        broadcast_ids.push(wp.id.clone());
+                                    }
+                                    let mut prio = wp.priority;
+                                    egui::ComboBox::from_id_salt(("wp_prio", &wp.id))
+                                        .width(64.0)
+                                        .selected_text(prio.as_str())
+                                        .show_ui(ui, |ui| {
+                                            for opt in WaypointPriority::ALL {
+                                                if ui
+                                                    .selectable_value(&mut prio, opt, opt.as_str())
+                                                    .changed()
+                                                {
+                                                    priority_updates.push((wp.id.clone(), prio));
+                                                }
+                                            }
+                                        });
                                     let mut col = wp.color;
                                     if color_combo(ui, ("wp_col", &wp.id), &mut col, p.is_dark) {
                                         color_updates.push((wp.id.clone(), col));
                                     }
-                                    if is_active {
+                                    if is_tracked && !is_primary {
                                         if ui
-                                            .small_button(RichText::new("✓ Active").color(p.success))
-                                            .on_hover_text("Click to unload this beacon from the HUD")
+                                            .small_button("★")
+                                            .on_hover_text("Make primary top compass card")
                                             .clicked()
                                         {
-                                            load_id = Some(None);
+                                            set_primary_id = Some(wp.id.clone());
+                                        }
+                                    }
+                                    if is_tracked {
+                                        let lbl = if is_primary { "★ Primary" } else { "✓ Tracked" };
+                                        if ui
+                                            .small_button(RichText::new(lbl).color(p.success))
+                                            .on_hover_text("Click to untrack this beacon from HUD")
+                                            .clicked()
+                                        {
+                                            toggle_track_id = Some((wp.id.clone(), false));
                                         }
                                     } else if ui
-                                        .small_button(RichText::new("🎯 Load").color(p.accent))
-                                        .on_hover_text("Load this POI onto your HUD with live directional marker")
+                                        .small_button(RichText::new("🎯 Track").color(p.accent))
+                                        .on_hover_text("Track this POI on your HUD (multiple POIs can be tracked simultaneously)")
                                         .clicked()
                                     {
-                                        load_id = Some(Some(wp.id.clone()));
+                                        toggle_track_id = Some((wp.id.clone(), true));
                                     }
                                 });
                             });
@@ -1369,9 +1551,20 @@ impl SettingsWindowState {
             });
 
         let mut dirty = false;
-        if let Some(target_opt) = load_id {
-            shared.waypoints.write().set_active(target_opt.as_deref());
-            dirty = true;
+        if let Some((id, track_on)) = toggle_track_id {
+            let mut store = shared.waypoints.write();
+            if track_on {
+                if store.track_waypoint(&id, false) {
+                    dirty = true;
+                }
+            } else if store.untrack_waypoint(&id) {
+                dirty = true;
+            }
+        }
+        if let Some(pid) = set_primary_id {
+            if shared.waypoints.write().track_waypoint(&pid, true) {
+                dirty = true;
+            }
         }
         if let Some((id, new_name, new_notes)) = rename_commit {
             let mut store = shared.waypoints.write();
@@ -1382,22 +1575,508 @@ impl SettingsWindowState {
                 dirty = true;
             }
         }
-        if !color_updates.is_empty() || !removals.is_empty() {
+        if !color_updates.is_empty() || !priority_updates.is_empty() || !removals.is_empty() {
             let mut store = shared.waypoints.write();
             for (id, c) in color_updates {
                 if store.set_color(&id, c) {
                     dirty = true;
                 }
             }
-            for id in removals {
+            for (id, pr) in priority_updates {
+                if store.set_priority(&id, pr) {
+                    dirty = true;
+                }
+            }
+            for (id, was_team) in removals {
                 if store.remove(&id) {
                     dirty = true;
+                }
+                if was_team && team_enabled {
+                    let _ = shared
+                        .coordinator_tx
+                        .send(CoordinatorCommand::DeleteTeamPoi(id));
                 }
             }
         }
         if dirty {
             shared.save_waypoints();
         }
+        for bid in broadcast_ids {
+            let _ = shared
+                .coordinator_tx
+                .send(CoordinatorCommand::BroadcastExistingPoi(bid));
+        }
+    }
+
+    // ========================================================================
+    // Tab 5: Team Tracking (4-Digit Channel Code + Built-In Firebase Sync)
+    // ========================================================================
+    fn render_team_tab(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        shared: &Arc<AppSharedState>,
+    ) {
+        let mut s = shared.settings.read().clone();
+        let mut changed = false;
+        let status = shared.team_status.read().clone();
+        let room_snap = shared.team_sync.snapshot();
+        let test_busy = shared.team_test_in_progress.load(Ordering::Relaxed);
+        let has_builtin = has_embedded_firebase_config();
+        let has_custom = normalize_firebase_url(&s.team_firebase_url).is_some();
+        let server_ready = has_builtin || has_custom;
+
+        ScrollArea::vertical()
+            .id_salt("team_sync_tab_scroll")
+            .show(ui, |ui| {
+                // 1. Primary Squad Channel Card (dead-simple: Turn On + 4-Digit Code!)
+                Self::section_card(ui, p, "TEAM TRACKING & 4-DIGIT CHANNEL", |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut s.team_sync_enabled,
+                                RichText::new("Enable Team Tracking").strong().size(14.0),
+                            )
+                            .on_hover_text(
+                                "Turn on live breadcrumb sharing and POI broadcasts with everyone on your 4-digit channel",
+                            )
+                            .changed()
+                        {
+                            // Auto-generate a 4-digit channel code if turning on for the first time
+                            if s.team_sync_enabled && self.team_room_draft.trim().is_empty() {
+                                let pin = generate_channel_pin();
+                                self.team_room_draft = pin.clone();
+                                s.team_room_code = pin;
+                            }
+                            changed = true;
+                        }
+
+                        ui.add_space(12.0);
+                        let st_col = if status.is_connected() {
+                            p.success
+                        } else if matches!(
+                            status,
+                            iris_core::team::TeamConnectionStatus::Error(_)
+                                | iris_core::team::TeamConnectionStatus::Misconfigured(_)
+                        ) {
+                            p.danger
+                        } else {
+                            p.muted
+                        };
+                        ui.label(
+                            RichText::new(format!("● {}", status.label()))
+                                .strong()
+                                .size(13.0)
+                                .color(st_col),
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if server_ready {
+                                let badge = if has_custom {
+                                    "✓ Custom Server"
+                                } else {
+                                    "✓ Built-In Server Ready"
+                                };
+                                ui.label(RichText::new(badge).size(11.5).color(p.success));
+                            } else {
+                                ui.label(
+                                    RichText::new("⚠ Server Setup Needed Below")
+                                        .size(11.5)
+                                        .color(OverlayColor::Orange.rgb().into_color32()),
+                                );
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(
+                            "Enter the same 4-digit channel code as your squadmates to share live minimap breadcrumbs and broadcast POIs.",
+                        )
+                        .size(12.0)
+                        .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+
+                    // 4-Digit Channel Code row
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Channel Code (4 digits):").strong().color(p.text));
+                        let code_resp = ui.add(
+                            TextEdit::singleline(&mut self.team_room_draft)
+                                .desired_width(96.0)
+                                .char_limit(4)
+                                .font(egui::FontId::monospace(18.0))
+                                .hint_text("4829"),
+                        );
+                        // Keep strictly digits (0-9) for crisp 4-digit channel codes
+                        if code_resp.changed() {
+                            self.team_room_draft.retain(|c| c.is_ascii_digit());
+                            if self.team_room_draft.len() > 4 {
+                                self.team_room_draft.truncate(4);
+                            }
+                        }
+                        let enter_code =
+                            code_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+                        let pin_valid = is_valid_channel_pin(&self.team_room_draft);
+
+                        if ui
+                            .button("🎲 Random")
+                            .on_hover_text("Generate a random 4-digit channel code to share with your team")
+                            .clicked()
+                        {
+                            self.team_room_draft = generate_channel_pin();
+                            Self::apply_team_drafts(
+                                &self.team_url_draft,
+                                &self.team_api_key_draft,
+                                &self.team_room_draft,
+                                &self.team_callsign_draft,
+                                &mut s,
+                            );
+                            s.team_sync_enabled = true;
+                            changed = true;
+                            shared.set_status(
+                                format!(
+                                    "Switched to Team Channel {} — share this 4-digit code with your squad.",
+                                    s.team_room_code
+                                ),
+                                false,
+                            );
+                        }
+
+                        if ui
+                            .add_enabled(pin_valid, egui::Button::new("📋 Copy"))
+                            .on_hover_text("Copy the 4-digit channel code to clipboard")
+                            .clicked()
+                        {
+                            ui.output_mut(|o| {
+                                o.copied_text = self.team_room_draft.trim().to_string();
+                            });
+                            shared.set_status(
+                                format!("Copied Channel Code {} to clipboard.", self.team_room_draft),
+                                false,
+                            );
+                        }
+
+                        let channel_dirty = s.team_room_code != self.team_room_draft.trim()
+                            || s.team_callsign != self.team_callsign_draft.trim();
+                        let join_lbl = if !s.team_sync_enabled {
+                            "📡 Join Channel"
+                        } else if channel_dirty {
+                            "📡 Switch Channel*"
+                        } else {
+                            "✓ Active Channel"
+                        };
+                        if ui
+                            .add_enabled(pin_valid, egui::Button::new(join_lbl))
+                            .clicked()
+                            || (enter_code && pin_valid)
+                        {
+                            Self::apply_team_drafts(
+                                &self.team_url_draft,
+                                &self.team_api_key_draft,
+                                &self.team_room_draft,
+                                &self.team_callsign_draft,
+                                &mut s,
+                            );
+                            s.team_sync_enabled = true;
+                            changed = true;
+                            shared.set_status(
+                                format!("Connected to Team Channel {}.", s.team_room_code),
+                                false,
+                            );
+                        }
+
+                        if !self.team_room_draft.is_empty() && !pin_valid {
+                            ui.label(
+                                RichText::new("Enter all 4 digits (0000–9999)")
+                                    .size(11.5)
+                                    .color(p.danger),
+                            );
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    // Pilot Callsign & Trail Color row
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Your Callsign:").color(p.muted));
+                        let name_resp = ui.add(
+                            TextEdit::singleline(&mut self.team_callsign_draft)
+                                .desired_width(190.0)
+                                .hint_text("Your Star Citizen handle…"),
+                        );
+                        if name_resp.lost_focus()
+                            && s.team_callsign != self.team_callsign_draft.trim()
+                        {
+                            s.team_callsign = self
+                                .team_callsign_draft
+                                .trim()
+                                .chars()
+                                .take(28)
+                                .collect();
+                            changed = true;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Trail Color:").color(p.muted));
+                        if color_combo(ui, "team_my_color", &mut s.team_color, p.is_dark) {
+                            changed = true;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("👁 Preview Team Minimap (15s)").clicked() {
+                                let _ = shared
+                                    .coordinator_tx
+                                    .send(CoordinatorCommand::ShowTestOverlay(
+                                        TestOverlayPart::Breadcrumbs,
+                                    ));
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 2. Connected Squad Roster on Current Channel
+                Self::section_card(ui, p, "PILOTS ON THIS CHANNEL", |ui| {
+                    if room_snap.members.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No active pilots on this channel yet. Turn on Team Tracking with the same 4-digit code — teammates appear here live as they fly with r_DisplayInfo 2/3 or /showlocation.",
+                            )
+                            .size(12.0)
+                            .color(p.muted),
+                        );
+                    } else {
+                        let now = chrono::Utc::now();
+                        for m in &room_snap.members {
+                            let is_me = m.member_id == shared.team_member_id;
+                            let c32 = overlay_color32(m.color);
+                            let age_s = (now - m.updated_at).num_seconds().max(0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("●").size(14.0).color(c32));
+                                ui.label(
+                                    RichText::new(if is_me {
+                                        format!("{} (You)", m.name)
+                                    } else {
+                                        m.name.clone()
+                                    })
+                                    .strong()
+                                    .color(c32),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "• {} breadcrumbs • seen {}",
+                                        m.points.len(),
+                                        format_age(age_s)
+                                    ))
+                                    .size(12.0)
+                                    .color(p.muted),
+                                );
+                            });
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+
+                // 3. Overlap Warnings & High-Priority Broadcast Preferences
+                Self::section_card(ui, p, "ALERT & TRAIL PREFERENCES", |ui| {
+                    if ui
+                        .checkbox(
+                            &mut s.team_warn_on_overlap,
+                            "Warn when flying into a teammate's swept area (VISITED BY <Callsign>)",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut s.team_auto_pin_high_priority,
+                            "Auto-show incoming High-Priority team POIs on my screen (dismissible)",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Breadcrumb Expiration:");
+                        if ui
+                            .add(
+                                Slider::new(
+                                    &mut s.team_breadcrumb_ttl_hours,
+                                    AppSettings::TEAM_TTL_MIN_HOURS
+                                        ..=AppSettings::TEAM_TTL_MAX_HOURS,
+                                )
+                                .suffix(" hrs"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(
+                            RichText::new("(Auto-prunes to 200 latest pts/pilot for $0/mo free tier)")
+                                .size(11.5)
+                                .color(p.muted),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                // 4. Advanced: Built-In / Custom Firebase Server Config (collapsed when built-in is ready!)
+                egui::Frame::none()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin::same(10.0))
+                    .show(ui, |ui| {
+                        let header_txt = if has_builtin {
+                            "⚙ Advanced: Custom Firebase Server Override (Optional)"
+                        } else {
+                            "⚙ Firebase Server Setup (Required for Source Builds Without firebase.local.env)"
+                        };
+                        egui::CollapsingHeader::new(quantico_text(header_txt, 12.5, p.muted))
+                            .default_open(!server_ready)
+                            .show(ui, |ui| {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(if has_builtin {
+                                        "This build already includes built-in Firebase server settings. Leave these fields blank to use the built-in server, or enter your own Firebase Realtime Database URL to override it."
+                                    } else {
+                                        "This build was compiled without a local firebase.local.env file. Paste your Firebase Realtime Database URL below (or copy firebase.local.env.example to firebase.local.env before compiling so teammates never have to enter it). See FIREBASE_TEAM_SYNC.md."
+                                    })
+                                    .size(11.5)
+                                    .color(p.muted),
+                                );
+                                ui.add_space(6.0);
+
+                                egui::Grid::new("team_firebase_adv_grid")
+                                    .num_columns(2)
+                                    .spacing([12.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("Firebase RTDB URL:");
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                TextEdit::singleline(&mut self.team_url_draft)
+                                                    .desired_width(370.0)
+                                                    .hint_text(if has_builtin {
+                                                        "(Using built-in server — paste custom https:// URL to override)"
+                                                    } else {
+                                                        "https://your-project-default-rtdb.firebaseio.com"
+                                                    }),
+                                            );
+                                            if !self.team_url_draft.trim().is_empty()
+                                                && normalize_firebase_url(&self.team_url_draft)
+                                                    .is_none()
+                                            {
+                                                ui.label(
+                                                    RichText::new("Must start with https://")
+                                                        .size(11.5)
+                                                        .color(p.danger),
+                                                );
+                                            }
+                                        });
+                                        ui.end_row();
+
+                                        ui.label("Web API Key (Optional):");
+                                        ui.add(
+                                            TextEdit::singleline(&mut self.team_api_key_draft)
+                                                .desired_width(370.0)
+                                                .password(true)
+                                                .hint_text(
+                                                    "Optional — enables Firebase Anonymous Auth automatically",
+                                                ),
+                                        );
+                                        ui.end_row();
+                                    });
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("💾 Save Server Settings").clicked() {
+                                        Self::apply_team_drafts(
+                                            &self.team_url_draft,
+                                            &self.team_api_key_draft,
+                                            &self.team_room_draft,
+                                            &self.team_callsign_draft,
+                                            &mut s,
+                                        );
+                                        changed = true;
+                                        shared.set_status("Saved Firebase server settings.", false);
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !test_busy,
+                                            egui::Button::new(if test_busy {
+                                                "Testing…"
+                                            } else {
+                                                "🔌 Test Connection"
+                                            }),
+                                        )
+                                        .clicked()
+                                    {
+                                        Self::apply_team_drafts(
+                                            &self.team_url_draft,
+                                            &self.team_api_key_draft,
+                                            &self.team_room_draft,
+                                            &self.team_callsign_draft,
+                                            &mut s,
+                                        );
+                                        *shared.settings.write() = s.clone();
+                                        shared.save_settings(false);
+                                        shared.spawn_test_team_connection();
+                                    }
+                                    if has_custom && has_builtin && ui.small_button("Reset to Built-In").clicked() {
+                                        self.team_url_draft.clear();
+                                        self.team_api_key_draft.clear();
+                                        s.team_firebase_url.clear();
+                                        s.team_firebase_api_key.clear();
+                                        changed = true;
+                                        shared.set_status("Reverted to built-in Firebase server.", false);
+                                    }
+                                    if ui.small_button("📋 Rules (Anon Auth)").clicked() {
+                                        ui.output_mut(|o| {
+                                            o.copied_text = FIREBASE_RULES_ANON_AUTH.to_string();
+                                        });
+                                        shared.set_status(
+                                            "Copied Firebase RTDB Security Rules (Anonymous Auth).",
+                                            false,
+                                        );
+                                    }
+                                    if ui.small_button("📋 Rules (No API Key)").clicked() {
+                                        ui.output_mut(|o| {
+                                            o.copied_text =
+                                                FIREBASE_RULES_ROOM_CODE_ONLY.to_string();
+                                        });
+                                        shared.set_status(
+                                            "Copied Firebase RTDB Security Rules (Room-Code Only).",
+                                            false,
+                                        );
+                                    }
+                                });
+                            });
+                    });
+            });
+
+        if changed {
+            *shared.settings.write() = s;
+            shared.save_settings(false);
+        }
+    }
+
+    fn apply_team_drafts(
+        url: &str,
+        api_key: &str,
+        room: &str,
+        callsign: &str,
+        s: &mut AppSettings,
+    ) {
+        s.team_firebase_url = url.trim().trim_end_matches('/').to_string();
+        s.team_firebase_api_key = api_key.trim().to_string();
+        s.team_room_code = room.trim().to_string();
+        s.team_callsign = callsign.trim().chars().take(28).collect();
     }
 
     fn import_waypoints_dialog(&self, shared: &Arc<AppSharedState>) {
@@ -1529,6 +2208,32 @@ impl SettingsWindowState {
                             );
                             if ui.small_button("Reset (Alt+Shift+P)").clicked() {
                                 s.hotkey_save_waypoint = "Alt+Shift+P".to_string();
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            self.hotkey_row(
+                                ui,
+                                p,
+                                "Broadcast Team POI Form:",
+                                &s.hotkey_broadcast_poi,
+                                RecordingHotkey::BroadcastPoi,
+                            );
+                            if ui.small_button("Reset (Alt+Shift+B)").clicked() {
+                                s.hotkey_broadcast_poi = "Alt+Shift+B".to_string();
+                                changed = true;
+                            }
+                            ui.end_row();
+
+                            self.hotkey_row(
+                                ui,
+                                p,
+                                "Capture /showlocation Coords:",
+                                &s.hotkey_showlocation,
+                                RecordingHotkey::ShowLocation,
+                            );
+                            if ui.small_button("Reset (Alt+Shift+L)").clicked() {
+                                s.hotkey_showlocation = "Alt+Shift+L".to_string();
                                 changed = true;
                             }
                             ui.end_row();
@@ -2330,6 +3035,68 @@ impl SettingsWindowState {
 
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("/showlocation Hotkey ({}) Mode:", s.hotkey_showlocation));
+                        egui::ComboBox::from_id_salt("showlocation_mode_combo")
+                            .width(285.0)
+                            .selected_text(match s.showlocation_mode {
+                                ShowLocationMode::ClipboardHelper => {
+                                    "Clipboard Helper (Zero Synthetic Input)"
+                                }
+                                ShowLocationMode::AutoType => {
+                                    "Auto-Type in Chat (Opt-In: Enter -> /showlocation)"
+                                }
+                            })
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut s.showlocation_mode,
+                                        ShowLocationMode::ClipboardHelper,
+                                        "Clipboard Helper (Zero Synthetic Input — 100% EAC-Safe)",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                if ui
+                                    .selectable_value(
+                                        &mut s.showlocation_mode,
+                                        ShowLocationMode::AutoType,
+                                        "Auto-Type in Chat (Opt-In — sends Enter, /showlocation, Enter)",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            });
+
+                        if s.showlocation_mode == ShowLocationMode::AutoType {
+                            ui.add_space(8.0);
+                            if ui
+                                .checkbox(
+                                    &mut s.showlocation_toggle_f12,
+                                    "Toggle F12 before & after (for hidden chat)",
+                                )
+                                .on_hover_text(
+                                    "Presses F12 to show chat before typing /showlocation and F12 again afterward to re-hide it. Leave unchecked if Enter already opens chat while hidden.",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        }
+                    });
+                    if s.showlocation_mode == ShowLocationMode::AutoType {
+                        ui.label(
+                            RichText::new(
+                                "Note: Opt-in Auto-Type sends hardware keystrokes only while Star Citizen is focused and waits for Alt/Shift/Ctrl release so Alt+Enter is never triggered.",
+                            )
+                            .size(11.0)
+                            .color(p.muted),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Visited Cloud Radius:");
                         if ui
                             .add_enabled(
@@ -2705,6 +3472,8 @@ impl SettingsWindowState {
                                 s.hotkey_interactive_overlay = formatted
                             }
                             RecordingHotkey::SaveWaypoint => s.hotkey_save_waypoint = formatted,
+                            RecordingHotkey::BroadcastPoi => s.hotkey_broadcast_poi = formatted,
+                            RecordingHotkey::ShowLocation => s.hotkey_showlocation = formatted,
                             RecordingHotkey::RadarZoomIn => s.hotkey_radar_zoom_in = formatted,
                             RecordingHotkey::RadarZoomOut => s.hotkey_radar_zoom_out = formatted,
                         }

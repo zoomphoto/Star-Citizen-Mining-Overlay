@@ -3,12 +3,12 @@ use chrono::{Duration as ChronoDuration, Utc};
 use crossbeam_channel::Receiver;
 use iris_core::breadcrumbs::{
     planetary_enu_basis, zones_match, BreadcrumbTrail, DisplayInfoStabilizer, LocalBodyStabilizer,
-    RecordOutcome, SpaceCoord,
+    RecordOutcome, SpaceCoord, TeamTrailInput,
 };
-use iris_core::config::{AppSettings, CaptureMethod};
+use iris_core::config::{AppSettings, CaptureMethod, ShowLocationMode};
 use iris_core::models::{
     BreadcrumbOverlayInfo, BreadcrumbWaypointPin, DebugOverlayInfo, DebugStatusLevel, IntRect,
-    OverlayColor, OverlayModel, ProximityZone,
+    OverlayColor, OverlayModel, ProximityZone, WaypointPriority,
 };
 use iris_core::overlay::{
     BorderlessNoticeTracker, GameWindowRules, GameWindowState, SoftwareOverlayPainter,
@@ -17,11 +17,15 @@ use iris_core::overlay::{
 use iris_core::pipeline::{
     LiveDetectionPipeline, PipelineStats, TimedOverlayPress, TimedOverlayRun,
 };
-use iris_core::waypoints::{HeadingTracker, LivePositionFix, WaypointGuidance};
+use iris_core::team::{TeamInboundEvent, MAX_TEAM_POINTS_PER_MEMBER};
+use iris_core::waypoints::{
+    HeadingTracker, LivePositionFix, TeamPoiMergeOutcome, WaypointGuidance,
+};
 use iris_platform::{
     create_clipboard_watcher, create_display_info_ocr, create_frame_capturer, create_game_detector,
     create_hotkey_listener, create_overlay_window, create_tray_backend, open_folder_or_file,
-    HotkeyAction, IpcCommand, OverlayWindowBackend, SingleInstanceIpc, TrayAction,
+    set_clipboard_text, trigger_showlocation_autotype, HotkeyAction, IpcCommand,
+    OverlayWindowBackend, SingleInstanceIpc, TrayAction,
 };
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -79,6 +83,9 @@ fn run_coordinator_loop(
     };
     let mut cached_breadcrumb_info: Option<BreadcrumbOverlayInfo> = None;
     let mut last_breadcrumb_refresh_ms: f64 = f64::NEG_INFINITY;
+    let mut uploaded_team_pt_ids: std::collections::VecDeque<u64> =
+        std::collections::VecDeque::new();
+    let mut last_team_pos_upload: Option<(SpaceCoord, f64)> = None;
     {
         let summary = if breadcrumbs.is_empty() {
             "No breadcrumbs recorded yet".to_string()
@@ -261,8 +268,65 @@ fn run_coordinator_loop(
 
     let apply_interactive = |shared: &Arc<AppSharedState>| {
         let prev = shared.interactive_open.load(Ordering::Relaxed);
+        shared.interactive_focus_poi.store(false, Ordering::Relaxed);
         shared.interactive_open.store(!prev, Ordering::Relaxed);
         shared.request_repaint();
+    };
+
+    let apply_open_broadcast_poi = |shared: &Arc<AppSharedState>| {
+        shared.interactive_focus_poi.store(true, Ordering::Relaxed);
+        shared.interactive_open.store(true, Ordering::Relaxed);
+        shared.request_repaint();
+    };
+
+    let apply_showlocation = |shared: &Arc<AppSharedState>,
+                              transient_toast: &mut Option<(String, f64)>,
+                              center_toast: &mut Option<(String, f64)>,
+                              now_ms: f64| {
+        let (mode, toggle_f12) = {
+            let s = shared.settings.read();
+            (s.showlocation_mode, s.showlocation_toggle_f12)
+        };
+        match mode {
+            ShowLocationMode::ClipboardHelper => match set_clipboard_text("/showlocation") {
+                Ok(()) => {
+                    *center_toast = Some((
+                        "COPIED /showlocation — Press Enter, Ctrl+V, Enter in SC".to_string(),
+                        now_ms + BREADCRUMB_TOAST_DURATION_MS,
+                    ));
+                }
+                Err(err) => {
+                    let msg = format!("Clipboard write failed: {}", err);
+                    *transient_toast = Some((msg.clone(), now_ms + BREADCRUMB_TOAST_DURATION_MS));
+                    shared.set_status(msg, true);
+                }
+            },
+            ShowLocationMode::AutoType => {
+                let g = shared.last_game_window.read().clone();
+                if !g.present || !g.focused || g.minimized {
+                    *transient_toast = Some((
+                        "Focus Star Citizen first to run /showlocation".to_string(),
+                        now_ms + TOGGLE_TOAST_DURATION_MS,
+                    ));
+                    return;
+                }
+                match trigger_showlocation_autotype(toggle_f12) {
+                    Ok(()) => {
+                        let f12_tag = if toggle_f12 { " (with F12)" } else { "" };
+                        *transient_toast = Some((
+                            format!("Running /showlocation{}…", f12_tag),
+                            now_ms + TOGGLE_TOAST_DURATION_MS,
+                        ));
+                    }
+                    Err(err) => {
+                        let msg = format!("/showlocation auto-type error: {}", err);
+                        *transient_toast =
+                            Some((msg.clone(), now_ms + BREADCRUMB_TOAST_DURATION_MS));
+                        shared.set_status(msg, true);
+                    }
+                }
+            }
+        }
     };
 
     let apply_clear_breadcrumbs = |shared: &Arc<AppSharedState>,
@@ -270,10 +334,13 @@ fn run_coordinator_loop(
                                    display_info_stab: &mut DisplayInfoStabilizer,
                                    live_space_pos: &mut Option<SpaceCoord>,
                                    cached_breadcrumb_info: &mut Option<BreadcrumbOverlayInfo>,
+                                   uploaded_team_pt_ids: &mut std::collections::VecDeque<u64>,
                                    transient_toast: &mut Option<(String, f64)>,
                                    now_ms: f64| {
         breadcrumbs.clear();
         display_info_stab.reset();
+        uploaded_team_pt_ids.clear();
+        shared.team_sync.clear_my_trail();
         *live_space_pos = None;
         *cached_breadcrumb_info = None;
         let path = shared.paths.breadcrumbs_file();
@@ -325,6 +392,8 @@ fn run_coordinator_loop(
                                breadcrumbs: &BreadcrumbTrail,
                                name: Option<String>,
                                color: Option<OverlayColor>,
+                               priority: WaypointPriority,
+                               broadcast: bool,
                                center_toast: &mut Option<(String, f64)>,
                                now_ms: f64| {
         let root_coord = live_pos_fix
@@ -343,30 +412,65 @@ fn run_coordinator_loop(
             .as_ref()
             .map(|(disp, _key, c)| (disp.clone(), *c));
         let zone_label = live_pos_fix.display_zone.clone();
+        let callsign = if broadcast {
+            Some(shared.team_config_from_settings().effective_callsign())
+        } else {
+            None
+        };
 
         let saved = {
             let mut store = shared.waypoints.write();
-            store.add_point_with_local(coord, local_body, name, zone_label, None, color, Utc::now())
+            store.add_point_full(
+                coord,
+                local_body,
+                name,
+                zone_label,
+                None,
+                color,
+                priority,
+                callsign,
+                broadcast,
+                Utc::now(),
+            )
         };
         shared.save_waypoints();
+
+        let mut broadcast_note = String::new();
+        if broadcast {
+            match shared.team_sync.broadcast_poi(saved.clone()) {
+                Ok(()) => {
+                    broadcast_note = if saved.priority == WaypointPriority::High {
+                        " • BROADCAST [HIGH]".to_string()
+                    } else {
+                        " • BROADCAST TO TEAM".to_string()
+                    };
+                }
+                Err(err) => {
+                    shared.set_status(format!("Saved locally, but broadcast failed: {}", err), true);
+                    return;
+                }
+            }
+        }
+
         let lock_badge = match saved.local_zone.as_deref() {
             Some(z) => format!("ZONE LOCK: {}", z.to_ascii_uppercase()),
             None => "DEEP SPACE".to_string(),
         };
-        let toast = format!("POI SAVED: {}  [{}]", saved.name, lock_badge);
+        let toast = format!("POI SAVED: {}  [{}]{}", saved.name, lock_badge, broadcast_note);
         tracing::info!(
-            "Saved POI '{}' (id={}) root=({:.1}, {:.1}, {:.1}) local_zone={:?} local={:?}",
+            "Saved POI '{}' (id={}, priority={:?}, broadcast={}) root=({:.1}, {:.1}, {:.1}) local_zone={:?}",
             saved.name,
             saved.id,
+            saved.priority,
+            broadcast,
             saved.coord.x,
             saved.coord.y,
             saved.coord.z,
             saved.local_zone,
-            saved.local_coord
         );
         *center_toast = Some((toast, now_ms + BREADCRUMB_TOAST_DURATION_MS));
         shared.set_status(
-            format!("Saved POI \"{}\" [{}].", saved.name, lock_badge),
+            format!("Saved POI \"{}\" [{}]{}.", saved.name, lock_badge, broadcast_note),
             false,
         );
     };
@@ -408,6 +512,15 @@ fn run_coordinator_loop(
                 &breadcrumbs,
                 None,
                 None,
+                WaypointPriority::Normal,
+                false,
+                &mut center_toast,
+                now_ms,
+            ),
+            IpcCommand::BroadcastPoi => apply_open_broadcast_poi(&shared),
+            IpcCommand::ShowLocation => apply_showlocation(
+                &shared,
+                &mut transient_toast,
                 &mut center_toast,
                 now_ms,
             ),
@@ -417,6 +530,7 @@ fn run_coordinator_loop(
                 &mut display_info_stab,
                 &mut live_space_pos,
                 &mut cached_breadcrumb_info,
+                &mut uploaded_team_pt_ids,
                 &mut transient_toast,
                 now_ms,
             ),
@@ -506,6 +620,15 @@ fn run_coordinator_loop(
                     &breadcrumbs,
                     None,
                     None,
+                    WaypointPriority::Normal,
+                    false,
+                    &mut center_toast,
+                    now_ms,
+                ),
+                IpcCommand::BroadcastPoi => apply_open_broadcast_poi(&shared),
+                IpcCommand::ShowLocation => apply_showlocation(
+                    &shared,
+                    &mut transient_toast,
                     &mut center_toast,
                     now_ms,
                 ),
@@ -515,6 +638,7 @@ fn run_coordinator_loop(
                     &mut display_info_stab,
                     &mut live_space_pos,
                     &mut cached_breadcrumb_info,
+                    &mut uploaded_team_pt_ids,
                     &mut transient_toast,
                     now_ms,
                 ),
@@ -594,6 +718,8 @@ fn run_coordinator_loop(
                         &breadcrumbs,
                         None,
                         None,
+                        WaypointPriority::Normal,
+                        false,
                         &mut center_toast,
                         now_ms,
                     );
@@ -616,6 +742,7 @@ fn run_coordinator_loop(
                         &mut display_info_stab,
                         &mut live_space_pos,
                         &mut cached_breadcrumb_info,
+                        &mut uploaded_team_pt_ids,
                         &mut transient_toast,
                         now_ms,
                     );
@@ -663,6 +790,15 @@ fn run_coordinator_loop(
                     &breadcrumbs,
                     None,
                     None,
+                    WaypointPriority::Normal,
+                    false,
+                    &mut center_toast,
+                    now_ms,
+                ),
+                HotkeyAction::BroadcastPoi => apply_open_broadcast_poi(&shared),
+                HotkeyAction::ShowLocation => apply_showlocation(
+                    &shared,
+                    &mut transient_toast,
                     &mut center_toast,
                     now_ms,
                 ),
@@ -693,6 +829,7 @@ fn run_coordinator_loop(
                 CoordinatorCommand::SettingsUpdated { reset_capture } => {
                     let s = shared.settings.read().clone();
                     hotkeys.update_bindings(&s);
+                    shared.team_sync.update_config(shared.team_config_from_settings());
                     if let Some(t) = tray.as_mut() {
                         t.set_overlay_enabled(!s.overlay_disabled);
                         t.set_players_orgs_enabled(s.players_orgs_enabled);
@@ -750,16 +887,51 @@ fn run_coordinator_loop(
                 CoordinatorCommand::OpenInteractive => {
                     apply_interactive(&shared);
                 }
-                CoordinatorCommand::SaveWaypoint { name, color } => {
+                CoordinatorCommand::SaveWaypoint {
+                    name,
+                    color,
+                    priority,
+                    broadcast,
+                } => {
                     apply_save_waypoint(
                         &shared,
                         &live_pos_fix,
                         &breadcrumbs,
                         name,
                         color,
+                        priority,
+                        broadcast,
                         &mut center_toast,
                         now_ms,
                     );
+                }
+                CoordinatorCommand::BroadcastExistingPoi(id) => {
+                    let callsign = shared.team_config_from_settings().effective_callsign();
+                    let wp_opt = shared.waypoints.write().mark_team_shared(&id, &callsign);
+                    if let Some(wp) = wp_opt {
+                        shared.save_waypoints();
+                        match shared.team_sync.broadcast_poi(wp.clone()) {
+                            Ok(()) => {
+                                let prio_tag = if wp.priority == WaypointPriority::High {
+                                    " [HIGH PRIORITY]"
+                                } else {
+                                    ""
+                                };
+                                let msg = format!("BROADCAST POI: {}{}", wp.name, prio_tag);
+                                center_toast = Some((msg, now_ms + BREADCRUMB_TOAST_DURATION_MS));
+                                shared.set_status(
+                                    format!("Broadcast POI \"{}\" to team{}.", wp.name, prio_tag),
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                shared.set_status(err, true);
+                            }
+                        }
+                    }
+                }
+                CoordinatorCommand::DeleteTeamPoi(id) => {
+                    shared.team_sync.delete_team_poi(id);
                 }
                 CoordinatorCommand::WaypointsUpdated => {
                     cached_breadcrumb_info = None;
@@ -771,6 +943,7 @@ fn run_coordinator_loop(
                         &mut display_info_stab,
                         &mut live_space_pos,
                         &mut cached_breadcrumb_info,
+                        &mut uploaded_team_pt_ids,
                         &mut transient_toast,
                         now_ms,
                     );
@@ -807,11 +980,91 @@ fn run_coordinator_loop(
         let mut settings = shared.settings.read().clone();
         let interactive_open = shared.interactive_open.load(Ordering::Relaxed);
 
-        let active_waypoint = if settings.waypoints_enabled {
-            shared.waypoints.read().active().cloned()
+        // 4b. Drain incoming real-time Firebase Team Sync events (teammate trails & POI broadcasts)
+        while let Some(ev) = shared.team_sync.try_recv_event() {
+            match ev {
+                TeamInboundEvent::PoiUpserted {
+                    waypoint,
+                    is_initial_sync,
+                } => {
+                    let wp_name = waypoint.name.clone();
+                    let wp_author = waypoint
+                        .created_by
+                        .clone()
+                        .unwrap_or_else(|| "Team".to_string());
+                    let wp_prio = waypoint.priority;
+                    let outcome = shared
+                        .waypoints
+                        .write()
+                        .upsert_team_poi(waypoint, settings.team_auto_pin_high_priority);
+                    if outcome != TeamPoiMergeOutcome::Unchanged {
+                        shared.save_waypoints();
+                        cached_breadcrumb_info = None;
+                    }
+                    match outcome {
+                        TeamPoiMergeOutcome::AutoPinnedHigh => {
+                            let msg = format!(
+                                "HIGH PRIORITY POI from {}: {}",
+                                wp_author.to_ascii_uppercase(),
+                                wp_name
+                            );
+                            center_toast = Some((msg.clone(), now_ms + 7_500.0));
+                            shared.set_status(msg, false);
+                        }
+                        TeamPoiMergeOutcome::Added if !is_initial_sync => {
+                            let prio_lbl = if wp_prio == WaypointPriority::High {
+                                " [HIGH]"
+                            } else {
+                                ""
+                            };
+                            transient_toast = Some((
+                                format!("Team POI from {}: {}{}", wp_author, wp_name, prio_lbl),
+                                now_ms + BREADCRUMB_TOAST_DURATION_MS,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                TeamInboundEvent::PoiRemoved { poi_id } => {
+                    let removed = {
+                        let mut store = shared.waypoints.write();
+                        let is_team = store
+                            .waypoints
+                            .iter()
+                            .find(|w| w.id == poi_id)
+                            .is_some_and(|w| w.team_shared);
+                        if is_team {
+                            store.remove(&poi_id)
+                        } else {
+                            false
+                        }
+                    };
+                    if removed {
+                        shared.save_waypoints();
+                        cached_breadcrumb_info = None;
+                    }
+                }
+                TeamInboundEvent::RoomUpdated => {
+                    cached_breadcrumb_info = None;
+                    shared.request_repaint();
+                }
+                TeamInboundEvent::StatusChanged(st) => {
+                    *shared.team_status.write() = st;
+                    cached_breadcrumb_info = None;
+                    shared.request_repaint();
+                }
+            }
+        }
+
+        let (tracked_waypoints, all_waypoints) = if settings.waypoints_enabled {
+            let guard = shared.waypoints.read();
+            let tracked: Vec<_> = guard.tracked_waypoints().into_iter().cloned().collect();
+            let all = guard.waypoints.clone();
+            (tracked, all)
         } else {
-            None
+            (Vec::new(), Vec::new())
         };
+        let active_waypoint = tracked_waypoints.first().cloned();
         let track_position = settings.breadcrumbs_enabled || settings.waypoints_enabled;
         let auto_ocr_enabled = (settings.breadcrumbs_enabled
             && settings.breadcrumbs_auto_displayinfo)
@@ -827,8 +1080,16 @@ fn run_coordinator_loop(
 
                     if settings.breadcrumbs_enabled {
                         let radius_km = settings.breadcrumbs_visited_radius_km as f64;
-                        if let RecordOutcome::Recorded { point, proximity } =
-                            breadcrumbs.record(coord, radius_km, None, now_utc)
+                        let fresh_local = if now_ms - last_body_seen_ms <= 15_000.0 {
+                            live_pos_fix
+                                .body
+                                .as_ref()
+                                .map(|(disp, _key, c)| (disp.clone(), *c))
+                        } else {
+                            None
+                        };
+                        if let RecordOutcome::Recorded { point, proximity } = breadcrumbs
+                            .record_with_local(coord, fresh_local, radius_km, None, now_utc)
                         {
                             display_info_stab.note_manual_drop(coord, now_utc);
                             // Keep live_space_pos = None on manual /showlocation so build_overlay_info
@@ -840,19 +1101,35 @@ fn run_coordinator_loop(
                                     tracing::warn!("Failed saving breadcrumbs: {}", err);
                                 }
                             }
+                            if settings.team_sync_enabled {
+                                let prune_ids = record_team_pt_id(&mut uploaded_team_pt_ids, point.id);
+                                shared.team_sync.upload_breadcrumb(
+                                    point.clone(),
+                                    prune_ids,
+                                    Some(live_pos_fix.clone()),
+                                );
+                                last_team_pos_upload = Some((coord, now_ms));
+                            }
                             let toast = BreadcrumbTrail::toast_text(&point, &proximity);
                             tracing::info!(
-                                "Breadcrumb #{} logged ({:?}, nearest={:?} km)",
+                                "Breadcrumb #{} logged via /showlocation ({:?}, zone={:?}, nearest={:?} km)",
                                 point.id,
                                 proximity.zone,
+                                point.local_zone,
                                 proximity.nearest_distance_km
                             );
                             transient_toast = Some((toast, now_ms + BREADCRUMB_TOAST_DURATION_MS));
-                            cached_breadcrumb_info = breadcrumbs.build_overlay_info(
-                                radius_km,
-                                settings.effective_breadcrumb_radar_km(),
-                                settings.breadcrumbs_screen_cloud,
+                            let body_ref = if now_ms - last_body_seen_ms <= 15_000.0 {
+                                live_pos_fix.body.as_ref().map(|(_, k, c)| (k.as_str(), *c))
+                            } else {
+                                None
+                            };
+                            cached_breadcrumb_info = build_team_breadcrumb_overlay(
+                                &breadcrumbs,
+                                &shared,
+                                &settings,
                                 live_space_pos,
+                                body_ref,
                                 now_utc,
                             );
                             last_breadcrumb_refresh_ms = now_ms;
@@ -988,6 +1265,23 @@ fn run_coordinator_loop(
                                         tracing::warn!("Failed saving breadcrumbs: {}", err);
                                     }
                                 }
+                                if settings.team_sync_enabled {
+                                    let prune_ids =
+                                        record_team_pt_id(&mut uploaded_team_pt_ids, point.id);
+                                    shared.team_sync.upload_breadcrumb(
+                                        point.clone(),
+                                        prune_ids,
+                                        Some(live_pos_fix.clone()),
+                                    );
+                                    if let Some(c) = live_pos_fix
+                                        .body
+                                        .as_ref()
+                                        .map(|(_, _, c)| *c)
+                                        .or(live_pos_fix.root)
+                                    {
+                                        last_team_pos_upload = Some((c, now_ms));
+                                    }
+                                }
                                 tracing::info!(
                                     "Auto breadcrumb #{} from r_DisplayInfo ({:?}, zone={:?}, nearest={:?} km)",
                                     point.id,
@@ -1004,10 +1298,10 @@ fn run_coordinator_loop(
                         }
 
                         let body_ref = live_pos_fix.body.as_ref().map(|(_, k, c)| (k.as_str(), *c));
-                        cached_breadcrumb_info = breadcrumbs.build_overlay_info_dual(
-                            radius_km,
-                            settings.effective_breadcrumb_radar_km(),
-                            settings.breadcrumbs_screen_cloud,
+                        cached_breadcrumb_info = build_team_breadcrumb_overlay(
+                            &breadcrumbs,
+                            &shared,
+                            &settings,
                             live_space_pos,
                             body_ref,
                             now_utc,
@@ -1021,6 +1315,27 @@ fn run_coordinator_loop(
                     }
 
                     if fix_updated {
+                        // Throttled live ship position heartbeat to Firebase (only if moved >= 250 m & >= 10 s)
+                        if settings.team_sync_enabled {
+                            if let Some(cur_c) = live_pos_fix
+                                .body
+                                .as_ref()
+                                .map(|(_, _, c)| *c)
+                                .or(live_pos_fix.root)
+                            {
+                                let due = match last_team_pos_upload {
+                                    None => true,
+                                    Some((prev_c, prev_ms)) => {
+                                        now_ms - prev_ms >= 10_000.0
+                                            && cur_c.distance_m(&prev_c) >= 250.0
+                                    }
+                                };
+                                if due {
+                                    shared.team_sync.update_live_pos(live_pos_fix.clone());
+                                    last_team_pos_upload = Some((cur_c, now_ms));
+                                }
+                            }
+                        }
                         *shared.last_position_fix.write() = live_pos_fix.clone();
                         shared.request_repaint();
                     }
@@ -1435,75 +1750,70 @@ fn run_coordinator_loop(
                 last_breadcrumb_refresh_ms = now_ms;
                 let body_ref = live_pos_fix.body.as_ref().map(|(_, k, c)| (k.as_str(), *c));
                 let radar_range_km = settings.effective_breadcrumb_radar_km();
-                cached_breadcrumb_info = breadcrumbs
-                    .build_overlay_info_dual(
-                        settings.breadcrumbs_visited_radius_km as f64,
-                        radar_range_km,
-                        settings.breadcrumbs_screen_cloud,
-                        live_space_pos,
-                        body_ref,
-                        Utc::now(),
-                    )
-                    .or_else(|| {
-                        Some(BreadcrumbOverlayInfo {
-                            zone: ProximityZone::Clear,
-                            headline: if settings.breadcrumbs_auto_displayinfo {
-                                "WAITING FOR r_DisplayInfo / /showlocation".to_string()
-                            } else {
-                                "READY - Type /showlocation in chat".to_string()
-                            },
-                            subline: format!(
-                                "0 pts  |  Cloud {} km",
-                                settings.breadcrumbs_visited_radius_km
-                            ),
-                            visited_radius_km: settings.breadcrumbs_visited_radius_km as f64,
-                            radar_range_km,
-                            heading_rad: None,
-                            show_screen_cloud: false,
-                            points: Vec::new(),
-                            active_waypoint: None,
-                        })
-                    });
-            }
-            let mut bc_model = cached_breadcrumb_info.clone();
-            if let (Some(bc), Some(wp)) = (bc_model.as_mut(), active_waypoint.as_ref()) {
-                let delta_opt =
-                    if let (Some((_, cur_key, cur_local)), Some(wp_zone), Some(wp_local)) =
-                        (&live_pos_fix.body, wp.local_zone.as_deref(), wp.local_coord)
-                    {
-                        if zones_match(cur_key, wp_zone) {
-                            let d_m = [
-                                wp_local.x - cur_local.x,
-                                wp_local.y - cur_local.y,
-                                wp_local.z - cur_local.z,
-                            ];
-                            if let Some((east, north, _)) = planetary_enu_basis(*cur_local) {
-                                let de = (d_m[0] * east[0] + d_m[1] * east[1] + d_m[2] * east[2])
-                                    / 1000.0;
-                                let dn =
-                                    (d_m[0] * north[0] + d_m[1] * north[1] + d_m[2] * north[2])
-                                        / 1000.0;
-                                Some((de, dn))
-                            } else {
-                                Some((d_m[0] / 1000.0, d_m[1] / 1000.0))
-                            }
+                cached_breadcrumb_info = build_team_breadcrumb_overlay(
+                    &breadcrumbs,
+                    &shared,
+                    &settings,
+                    live_space_pos,
+                    body_ref,
+                    Utc::now(),
+                )
+                .or_else(|| {
+                    let team_badge = if settings.team_sync_enabled {
+                        let cnt = shared.team_sync.snapshot().members.len();
+                        if cnt > 0 {
+                            Some(format!("TEAM {}", cnt))
                         } else {
-                            live_pos_fix
-                                .root
-                                .map(|r| ((wp.coord.x - r.x) / 1000.0, (wp.coord.y - r.y) / 1000.0))
+                            None
                         }
                     } else {
-                        live_pos_fix
-                            .root
-                            .map(|r| ((wp.coord.x - r.x) / 1000.0, (wp.coord.y - r.y) / 1000.0))
+                        None
                     };
-                if let Some((dx_km, dy_km)) = delta_opt {
-                    bc.active_waypoint = Some(BreadcrumbWaypointPin {
-                        name: wp.name.clone(),
-                        dx_km,
-                        dy_km,
-                        color: wp.color,
-                    });
+                    Some(BreadcrumbOverlayInfo {
+                        zone: ProximityZone::Clear,
+                        headline: if settings.breadcrumbs_auto_displayinfo {
+                            "WAITING FOR r_DisplayInfo / /showlocation".to_string()
+                        } else {
+                            "READY - Type /showlocation in chat".to_string()
+                        },
+                        subline: format!(
+                            "0 pts  |  Cloud {} km",
+                            settings.breadcrumbs_visited_radius_km
+                        ),
+                        visited_radius_km: settings.breadcrumbs_visited_radius_km as f64,
+                        radar_range_km,
+                        heading_rad: None,
+                        show_screen_cloud: false,
+                        points: Vec::new(),
+                        team_trails: Vec::new(),
+                        active_waypoint: None,
+                        waypoint_pins: Vec::new(),
+                        team_badge,
+                        visited_by: None,
+                    })
+                });
+            }
+            let mut bc_model = cached_breadcrumb_info.clone();
+            if let Some(bc) = bc_model.as_mut() {
+                bc.waypoint_pins.clear();
+                bc.active_waypoint = None;
+                for wp in &all_waypoints {
+                    let is_tracked = tracked_waypoints.iter().any(|t| t.id == wp.id);
+                    if let Some((dx_km, dy_km)) = project_waypoint_to_radar(wp, &live_pos_fix) {
+                        let pin = BreadcrumbWaypointPin {
+                            name: wp.name.clone(),
+                            dx_km,
+                            dy_km,
+                            color: wp.color,
+                            priority: wp.priority,
+                            is_active: is_tracked,
+                            created_by: wp.created_by.clone(),
+                        };
+                        if active_waypoint.as_ref().is_some_and(|a| a.id == wp.id) {
+                            bc.active_waypoint = Some(pin.clone());
+                        }
+                        bc.waypoint_pins.push(pin);
+                    }
                 }
             }
             model_to_draw.breadcrumb_info = bc_model;
@@ -1511,8 +1821,8 @@ fn run_coordinator_loop(
             model_to_draw.breadcrumb_info = None;
         }
 
-        if effective_overlay_active && settings.waypoints_enabled {
-            model_to_draw.waypoint_info = active_waypoint.as_ref().map(|wp| {
+        if effective_overlay_active && settings.waypoints_enabled && !tracked_waypoints.is_empty() {
+            let mut infos = tracked_waypoints.iter().map(|wp| {
                 WaypointGuidance::build_overlay_info_dual(
                     wp,
                     &live_pos_fix,
@@ -1522,8 +1832,11 @@ fn run_coordinator_loop(
                     now_ms,
                 )
             });
+            model_to_draw.waypoint_info = infos.next();
+            model_to_draw.extra_waypoints = infos.collect();
         } else {
             model_to_draw.waypoint_info = None;
+            model_to_draw.extra_waypoints.clear();
         }
 
         if model_to_draw.is_empty() {
@@ -1917,4 +2230,91 @@ fn publish_diagnostics(
         active_status: active_status.to_string(),
     };
     *shared.live_diagnostics.write() = snap;
+}
+
+fn record_team_pt_id(queue: &mut std::collections::VecDeque<u64>, new_id: u64) -> Vec<u64> {
+    queue.push_back(new_id);
+    let mut prune = Vec::new();
+    while queue.len() > MAX_TEAM_POINTS_PER_MEMBER {
+        if let Some(old) = queue.pop_front() {
+            prune.push(old);
+        }
+    }
+    prune
+}
+
+fn build_team_breadcrumb_overlay(
+    breadcrumbs: &BreadcrumbTrail,
+    shared: &Arc<AppSharedState>,
+    settings: &AppSettings,
+    live_root: Option<SpaceCoord>,
+    live_body: Option<(&str, SpaceCoord)>,
+    now: chrono::DateTime<Utc>,
+) -> Option<BreadcrumbOverlayInfo> {
+    let radius_km = settings.breadcrumbs_visited_radius_km as f64;
+    let radar_range_km = settings.effective_breadcrumb_radar_km();
+    if !settings.team_sync_enabled {
+        return breadcrumbs.build_overlay_info_dual(
+            radius_km,
+            radar_range_km,
+            settings.breadcrumbs_screen_cloud,
+            live_root,
+            live_body,
+            now,
+        );
+    }
+    let room = shared.team_sync.snapshot();
+    let total_members = room.members.len();
+    let others: Vec<TeamTrailInput<'_>> = room
+        .members
+        .iter()
+        .filter(|m| m.member_id != shared.team_member_id)
+        .map(|m| TeamTrailInput {
+            member_id: m.member_id.as_str(),
+            name: m.name.as_str(),
+            color: m.color,
+            live_root: m.live_root,
+            live_body: m.live_body.as_ref().map(|(z, c)| (z.as_str(), *c)),
+            points: m.points.as_slice(),
+        })
+        .collect();
+
+    breadcrumbs.build_overlay_info_with_team(
+        radius_km,
+        radar_range_km,
+        settings.breadcrumbs_screen_cloud,
+        live_root,
+        live_body,
+        &others,
+        settings.team_warn_on_overlap,
+        total_members,
+        now,
+    )
+}
+
+fn project_waypoint_to_radar(
+    wp: &iris_core::waypoints::Waypoint,
+    live_pos_fix: &LivePositionFix,
+) -> Option<(f64, f64)> {
+    if let (Some((_, cur_key, cur_local)), Some(wp_zone), Some(wp_local)) =
+        (&live_pos_fix.body, wp.local_zone.as_deref(), wp.local_coord)
+    {
+        if zones_match(cur_key, wp_zone) {
+            let d_m = [
+                wp_local.x - cur_local.x,
+                wp_local.y - cur_local.y,
+                wp_local.z - cur_local.z,
+            ];
+            if let Some((east, north, _)) = planetary_enu_basis(*cur_local) {
+                let de = (d_m[0] * east[0] + d_m[1] * east[1] + d_m[2] * east[2]) / 1000.0;
+                let dn = (d_m[0] * north[0] + d_m[1] * north[1] + d_m[2] * north[2]) / 1000.0;
+                return Some((de, dn));
+            } else {
+                return Some((d_m[0] / 1000.0, d_m[1] / 1000.0));
+            }
+        }
+    }
+    live_pos_fix
+        .root
+        .map(|r| ((wp.coord.x - r.x) / 1000.0, (wp.coord.y - r.y) / 1000.0))
 }

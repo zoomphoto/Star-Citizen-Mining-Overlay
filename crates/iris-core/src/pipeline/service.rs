@@ -501,6 +501,7 @@ impl LiveDetectionPipeline {
             debug_info: None,
             breadcrumb_info: None,
             waypoint_info: None,
+            extra_waypoints: Vec::new(),
         };
 
         let stats = PipelineStats {

@@ -22,8 +22,9 @@ Inspired by and **100% configuration-compatible** with [Niteb1rd/IRIS](https://g
 - **Live Right-Side HUD Panel & Citizen Dossier (`Shift+0`)**
   - Live side panel shows confirmed nearby handles, main & affiliate orgs, classification reason, and the first line of your personal dossier note.
   - Press `Shift+0` for the full-screen **Interactive Citizen Dossier**: search any citizen handle, inspect UEE Citizen Record #, moniker, and 2-column org breakdown, right-click players or org cards to set colors on the spot, open RSI profile/org pages, and write persistent **Dossier Notes** (`+930` Star Citizen in-lore year timestamps, automatically preserved across handle renames via UEE Citizen Record #).
-- **Mining HUD Signal Decoder**
+- **Mining HUD Signal Decoder & Team Breadcrumb Radar**
   - Reads 4–6 digit radar signal values from Star Citizen's mining HUD and decodes ore type + cluster count (e.g. `Quantainium 2x`, `Bexalite`, `Gold`) using Star Citizen 4.7 signatures (`mining.txt`).
+  - Tracks your flight path on a 2D Breadcrumb Radar (with zero-drift planetary/moon zone locking) and optionally syncs breadcrumbs + **Multi-POI / High-Priority Team Broadcasts** in real time over Firebase Realtime Database (\$0/month Spark free tier — see [FIREBASE_TEAM_SYNC.md](FIREBASE_TEAM_SYNC.md)).
 - **100% IRIS File Compatibility & Cloud Sync**
   - Drop-in compatible with IRIS `social-config.txt`, `settings.txt`, `mining.txt`, `exclusions.txt`, `dossier-notes.txt`, and `Data/cache.db` (SQLite WAL v3).
   - Built-in Import / Export and 24-hour **Hosted Config URL** sync (`Merge`, `MergeImportedWins`, or `BackupExisting`, with automatic GitHub blob → raw and Pastebin → raw URL normalization).
@@ -106,6 +107,9 @@ distrobox enter fedora-dev -- bash -lc "sudo dnf install -y rust cargo gcc pkgco
 | :--- | :--- | :--- |
 | Toggle Overlay On / Off | `Shift+F12` | `sc-overlay --toggle` |
 | Toggle Players & Orgs Scanner (CPU Saver) | `Shift+F11` | `sc-overlay --toggle-players` |
+| Quick-Save Local POI Beacon | `Alt+Shift+P` | `sc-overlay --save-poi` |
+| Open In-Game POI Broadcast Form (Name + Priority) | `Alt+Shift+B` | `sc-overlay --broadcast-poi` |
+| Capture Exact `/showlocation` Coords (Clipboard Helper / Opt-In Auto-Type) | `Alt+Shift+L` | `sc-overlay --showlocation` |
 | Breadcrumb Radar Zoom In / Out (`1 km` – `1000 km`) | `Alt+Shift+[` / `Alt+Shift+]` | `sc-overlay --radar-zoom-in` / `--radar-zoom-out` |
 | Toggle Live Debug / Heartbeat HUD | *(Settings / Tray)* | `sc-overlay --debug` |
 | Timed Overlay Peek (when disabled) | `Tab` | `sc-overlay --timed` |
