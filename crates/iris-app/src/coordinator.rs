@@ -588,6 +588,9 @@ fn run_coordinator_loop(
             match ipc_cmd {
                 IpcCommand::OpenSettings => {
                     shared.settings_open.store(true, Ordering::Relaxed);
+                    shared
+                        .settings_focus_requested
+                        .store(true, Ordering::Relaxed);
                     shared.request_repaint();
                 }
                 IpcCommand::ToggleOverlay => {
@@ -687,6 +690,9 @@ fn run_coordinator_loop(
             match act {
                 TrayAction::OpenSettings => {
                     shared.settings_open.store(true, Ordering::Relaxed);
+                    shared
+                        .settings_focus_requested
+                        .store(true, Ordering::Relaxed);
                     shared.request_repaint();
                 }
                 TrayAction::ToggleOverlay => {
