@@ -1,6 +1,10 @@
 # Rust / Cargo build outputs
 /target/
 
+# TypeScript / Vite UI build outputs
+/ui/node_modules/
+/ui/dist/
+
 # Portable runtime directories (created when --portable or local Config/ exists)
 /Config/
 /Data/

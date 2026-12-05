@@ -50,11 +50,12 @@ Inspired by and **100% configuration-compatible** with [Niteb1rd/IRIS](https://g
 ### Windows 11
 
 #### Run Pre-Built or Build from Source
-Requires [Rust stable](https://rustup.rs/) (`x86_64-pc-windows-msvc`):
+Requires [Rust stable](https://rustup.rs/) (`x86_64-pc-windows-msvc`) and [Node.js 20+](https://nodejs.org/):
 
 ```powershell
 git clone https://github.com/joesp/sc_overlay_rust.git
 cd sc_overlay_rust
+cd ui; npm install; npm run build; cd ..
 cargo build --release
 .\target\release\sc-overlay.exe
 ```
@@ -137,7 +138,8 @@ All configuration files (`social-config.txt`, `settings.txt`, `mining.txt`, `exc
 
 - `crates/iris-core` — Platform-agnostic OCR (`letters-model.bin`), O/0 & `-`/`_` disambiguation, chromatic aberration handling, Hungarian multi-frame tracker, mining HUD scanner, RSI HTTP client + HTML/JSON parsers, SQLite WAL v3 cache, TOML config & merger, and `tiny-skia` + `Quantico-Bold` anti-aliased software overlay renderer.
 - `crates/iris-platform` — Native Win32 (`DXGI`, `WGC`, `UpdateLayeredWindow`, `RegisterHotKey`, `Shell_NotifyIconW`) and Linux (`ashpd` XDG ScreenCast + PipeWire, `zwlr_layer_shell_v1` + X11 `SHAPE`, `evdev` + X11 hotkeys, `ksni` SNI tray, and single-instance TCP IPC) backends.
-- `crates/iris-app` — `sc-overlay` binary, background capture/detection coordinator thread, `eframe`/`egui` Settings window, and full-screen Interactive Citizen Dossier.
+- `crates/iris-app` — `sc-overlay` binary, background capture/detection coordinator thread, and Tauri v2 host bridging the native Rust backend to the modern TypeScript/React/Tailwind Settings window and full-screen Interactive Citizen Dossier.
+- `ui/` — Modern Linear/Raycast-inspired React + TypeScript + Tailwind CSS frontend compiled via Vite and embedded directly into the single `sc-overlay` binary.
 
 ---
 

@@ -24,6 +24,10 @@ if [[ -x "${REPO_ROOT}/sc-overlay" ]]; then
 elif [[ -x "${REPO_ROOT}/target/release/sc-overlay" ]]; then
     BINARY_PATH="${REPO_ROOT}/target/release/sc-overlay"
 elif command -v cargo >/dev/null 2>&1; then
+    if [[ ! -d "${REPO_ROOT}/ui/dist" ]] && command -v npm >/dev/null 2>&1; then
+        echo "==> Building TypeScript UI bundle..."
+        (cd "${REPO_ROOT}/ui" && npm ci && npm run build)
+    fi
     echo "==> Building release binary with cargo..."
     (cd "${REPO_ROOT}" && cargo build --release)
     BINARY_PATH="${REPO_ROOT}/target/release/sc-overlay"
@@ -35,7 +39,7 @@ else
     echo "     it in ${REPO_ROOT}/sc-overlay, then re-run this script; OR"
     echo "  B) Build inside a Fedora Distrobox container:"
     echo "       distrobox create --name fedora-dev --image registry.fedoraproject.org/fedora-toolbox:latest"
-    echo "       distrobox enter fedora-dev -- bash -lc 'sudo dnf install -y rust cargo gcc pkgconf-pkg-config libX11-devel wayland-devel libxkbcommon-devel mesa-libGL-devel && cd \"${REPO_ROOT}\" && cargo build --release'"
+    echo "       distrobox enter fedora-dev -- bash -lc 'sudo dnf install -y rust cargo nodejs npm gcc pkgconf-pkg-config libX11-devel wayland-devel libxkbcommon-devel mesa-libGL-devel gtk3-devel webkit2gtk4.1-devel && cd \"${REPO_ROOT}/ui\" && npm ci && npm run build && cd \"${REPO_ROOT}\" && cargo build --release'"
     echo "     Then re-run ./packaging/linux/install-bazzite.sh on the host."
     exit 1
 fi

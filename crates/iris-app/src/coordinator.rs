@@ -161,6 +161,7 @@ fn run_coordinator_loop(
     let mut last_debug_refresh_ms: f64 = f64::NEG_INFINITY;
     let mut cached_debug_info: Option<DebugOverlayInfo> = None;
     let mut last_diag_publish_ms: f64 = f64::NEG_INFINITY;
+    let mut next_capture_ms: f64 = 0.0;
 
     // Startup background checks (Hosted Config daily sync + optional release update check)
     {
@@ -384,11 +385,12 @@ fn run_coordinator_loop(
             format!("Breadcrumb Radar: {}", label),
             now_ms + TOGGLE_TOAST_DURATION_MS,
         ));
-        shared.save_settings(false);
+        shared.save_settings_async();
     };
 
     let apply_save_waypoint = |shared: &Arc<AppSharedState>,
                                live_pos_fix: &LivePositionFix,
+                               local_body_stab: &LocalBodyStabilizer,
                                breadcrumbs: &BreadcrumbTrail,
                                name: Option<String>,
                                color: Option<OverlayColor>,
@@ -396,22 +398,44 @@ fn run_coordinator_loop(
                                broadcast: bool,
                                center_toast: &mut Option<(String, f64)>,
                                now_ms: f64| {
-        let root_coord = live_pos_fix
-            .root
-            .or_else(|| breadcrumbs.points.last().map(|p| p.coord))
-            .or_else(|| live_pos_fix.body.as_ref().map(|(_, _, c)| *c));
-        let Some(coord) = root_coord else {
+        let now_utc = Utc::now();
+        // Prefer confirmed planetary lock; if the user hit Save POI right before the 2nd
+        // confirming OCR frame arrived, fall back to a fresh (<= 5s) pending planetary read.
+        let active_body = live_pos_fix
+            .body
+            .clone()
+            .or_else(|| local_body_stab.recent_pending(now_utc));
+
+        let (coord, local_body, zone_label) = if let Some((disp, key, body_c)) = active_body {
+            // Never borrow a stale breadcrumb Root coord from a different star system when we
+            // already have a live planetary Object Container fix.
+            let root_c = live_pos_fix.root.unwrap_or(body_c);
+            (root_c, Some((key, body_c)), Some(disp))
+        } else if let Some(root_c) = live_pos_fix.root {
+            (root_c, None, live_pos_fix.display_zone.clone())
+        } else if let Some(last_bc) = breadcrumbs.points.last() {
+            let bc_local = match (last_bc.local_zone.as_deref(), last_bc.local_coord) {
+                (Some(lz), Some(lc)) => {
+                    let norm = iris_core::breadcrumbs::normalize_zone_key(lz);
+                    if norm.is_empty() {
+                        None
+                    } else {
+                        Some((norm, lc))
+                    }
+                }
+                _ => None,
+            };
+            let z_lbl = bc_local
+                .as_ref()
+                .map(|(k, _)| iris_core::breadcrumbs::canonical_zone_display(k));
+            (last_bc.coord, bc_local, z_lbl)
+        } else {
             let msg = "NO POSITION FIX - Enable r_DisplayInfo 2/3 or run /showlocation";
             *center_toast = Some((msg.to_string(), now_ms + BREADCRUMB_TOAST_DURATION_MS));
             shared.set_status(msg, true);
             return;
         };
 
-        let local_body = live_pos_fix
-            .body
-            .as_ref()
-            .map(|(disp, _key, c)| (disp.clone(), *c));
-        let zone_label = live_pos_fix.display_zone.clone();
         let callsign = if broadcast {
             Some(shared.team_config_from_settings().effective_callsign())
         } else {
@@ -430,7 +454,7 @@ fn run_coordinator_loop(
                 priority,
                 callsign,
                 broadcast,
-                Utc::now(),
+                now_utc,
             )
         };
         shared.save_waypoints();
@@ -509,6 +533,7 @@ fn run_coordinator_loop(
             IpcCommand::SaveWaypoint => apply_save_waypoint(
                 &shared,
                 &live_pos_fix,
+                &local_body_stab,
                 &breadcrumbs,
                 None,
                 None,
@@ -572,6 +597,7 @@ fn run_coordinator_loop(
     while !shared.quit_requested.load(Ordering::Relaxed) {
         let tick_start = Instant::now();
         let now_ms = now_ms_fn();
+        let mut hud_urgent_redraw = false;
         coordinator_ticks = coordinator_ticks.wrapping_add(1);
         ticks_in_window += 1;
         if now_ms - rate_window_start_ms >= 500.0 {
@@ -588,6 +614,9 @@ fn run_coordinator_loop(
             match ipc_cmd {
                 IpcCommand::OpenSettings => {
                     shared.settings_open.store(true, Ordering::Relaxed);
+                    shared
+                        .settings_focus_requested
+                        .store(true, Ordering::Relaxed);
                     shared.request_repaint();
                 }
                 IpcCommand::ToggleOverlay => {
@@ -617,6 +646,7 @@ fn run_coordinator_loop(
                 IpcCommand::SaveWaypoint => apply_save_waypoint(
                     &shared,
                     &live_pos_fix,
+                    &local_body_stab,
                     &breadcrumbs,
                     None,
                     None,
@@ -687,6 +717,9 @@ fn run_coordinator_loop(
             match act {
                 TrayAction::OpenSettings => {
                     shared.settings_open.store(true, Ordering::Relaxed);
+                    shared
+                        .settings_focus_requested
+                        .store(true, Ordering::Relaxed);
                     shared.request_repaint();
                 }
                 TrayAction::ToggleOverlay => {
@@ -715,6 +748,7 @@ fn run_coordinator_loop(
                     apply_save_waypoint(
                         &shared,
                         &live_pos_fix,
+                        &local_body_stab,
                         &breadcrumbs,
                         None,
                         None,
@@ -762,6 +796,7 @@ fn run_coordinator_loop(
 
         // 3. Drain Global Hotkey actions
         while let Some(hk) = hotkeys.try_recv() {
+            hud_urgent_redraw = true;
             match hk {
                 HotkeyAction::ToggleOverlay => {
                     apply_toggle(
@@ -787,6 +822,7 @@ fn run_coordinator_loop(
                 HotkeyAction::SaveWaypoint => apply_save_waypoint(
                     &shared,
                     &live_pos_fix,
+                    &local_body_stab,
                     &breadcrumbs,
                     None,
                     None,
@@ -825,6 +861,7 @@ fn run_coordinator_loop(
 
         // 4. Drain UI CoordinatorCommands
         while let Ok(cmd) = cmd_rx.try_recv() {
+            hud_urgent_redraw = true;
             match cmd {
                 CoordinatorCommand::SettingsUpdated { reset_capture } => {
                     let s = shared.settings.read().clone();
@@ -896,6 +933,7 @@ fn run_coordinator_loop(
                     apply_save_waypoint(
                         &shared,
                         &live_pos_fix,
+                        &local_body_stab,
                         &breadcrumbs,
                         name,
                         color,
@@ -1074,6 +1112,17 @@ fn run_coordinator_loop(
             if let Some(clip_text) = clipboard.poll_text() {
                 if let Some(coord) = SpaceCoord::parse_showlocation(&clip_text) {
                     let now_utc = Utc::now();
+                    if let Some(prev_root) = live_pos_fix.root {
+                        if prev_root.distance_km(&coord) > 5_000.0
+                            && live_pos_fix.body.is_some()
+                            && now_ms - last_body_seen_ms > 3_000.0
+                        {
+                            live_pos_fix.body = None;
+                            active_body_key = None;
+                            body_heading_tracker.reset();
+                            local_body_stab.reset();
+                        }
+                    }
                     live_pos_fix.root = Some(coord);
                     *shared.last_position_fix.write() = live_pos_fix.clone();
                     root_heading_tracker.push(coord, now_ms);
@@ -1153,21 +1202,29 @@ fn run_coordinator_loop(
                     let mut fix_updated = false;
 
                     // 1. Update planetary/moon rotating local body frame (zero rotation drift!)
-                    if let Some((disp_zone, norm_key, raw_body_coord)) = telem.body {
-                        if let Some((acc_disp, acc_key, acc_coord)) =
+                    let saw_any_body_line =
+                        telem.body.is_some() || telem.body_ambiguous.is_some();
+                    let accepted_body =
+                        if let Some((disp_zone, norm_key, raw_body_coord)) = telem.body {
                             local_body_stab.ingest(disp_zone, norm_key, raw_body_coord, now_utc)
-                        {
-                            if active_body_key.as_deref() != Some(acc_key.as_str()) {
-                                active_body_key = Some(acc_key.clone());
-                                body_heading_tracker.reset();
-                            }
-                            body_heading_tracker.push(acc_coord, now_ms);
-                            live_pos_fix.body = Some((acc_disp.clone(), acc_key, acc_coord));
-                            live_pos_fix.display_zone = Some(acc_disp);
-                            last_body_seen_ms = now_ms;
-                            fix_updated = true;
+                        } else if let Some(raw_amb_coord) = telem.body_ambiguous {
+                            local_body_stab.ingest_ambiguous(raw_amb_coord, now_utc)
+                        } else {
+                            None
+                        };
+
+                    if let Some((acc_disp, acc_key, acc_coord)) = accepted_body {
+                        if active_body_key.as_deref() != Some(acc_key.as_str()) {
+                            active_body_key = Some(acc_key.clone());
+                            body_heading_tracker.reset();
                         }
-                    } else if telem.root.is_some()
+                        body_heading_tracker.push(acc_coord, now_ms);
+                        live_pos_fix.body = Some((acc_disp.clone(), acc_key, acc_coord));
+                        live_pos_fix.display_zone = Some(acc_disp);
+                        last_body_seen_ms = now_ms;
+                        fix_updated = true;
+                    } else if !saw_any_body_line
+                        && telem.root.is_some()
                         && live_pos_fix.body.is_some()
                         && now_ms - last_body_seen_ms > 45_000.0
                     {
@@ -1455,7 +1512,7 @@ fn run_coordinator_loop(
                     now_ms,
                 );
             }
-            thread::sleep(Duration::from_millis(80));
+            thread::sleep(Duration::from_millis(25));
             continue;
         }
 
@@ -1579,12 +1636,16 @@ fn run_coordinator_loop(
         let need_frame_capture = need_nameplate_scan || need_mining_scan || auto_ocr_enabled;
         let ocr_interval_ms = if active_waypoint.is_some() {
             150.0
+        } else if local_body_stab.has_pending() {
+            250.0
         } else {
             1_500.0
         };
-        let capture_due_this_tick = need_nameplate_scan
-            || need_mining_scan
-            || (auto_ocr_enabled && now_ms - last_display_info_submit_ms >= ocr_interval_ms);
+        let capture_due_this_tick = !hud_urgent_redraw
+            && now_ms >= next_capture_ms
+            && (need_nameplate_scan
+                || need_mining_scan
+                || (auto_ocr_enabled && now_ms - last_display_info_submit_ms >= ocr_interval_ms));
 
         if win_state == GameWindowState::Ready && effective_overlay_active {
             if !need_frame_capture {
@@ -1628,10 +1689,11 @@ fn run_coordinator_loop(
                                 let fw = frame.bgr.width;
                                 let fh = frame.bgr.height;
                                 if fw >= 320 && fh >= 200 {
-                                    // Top 20% x right 38% captures CamDir + ship/station + planetary Zone +
-                                    // solarsystem + Root Pos while keeping full 3x OCR upscale on 1440p.
-                                    let cw = ((fw as f64) * 0.38).round() as usize;
-                                    let ch = ((fh as f64) * 0.20).round() as usize;
+                                    // Top 26% x right 45% captures full r_DisplayInfo 2/3 stack including
+                                    // long `Zone: OOC_Stanton_1_Hurston Pos: ...` lines without left/bottom
+                                    // clipping, while staying <= 3600px at full 3x OCR upscale on 1080p & 1440p.
+                                    let cw = ((fw as f64) * 0.45).round() as usize;
+                                    let ch = ((fh as f64) * 0.26).round() as usize;
                                     let x0 = fw.saturating_sub(cw);
                                     let mut crop = Vec::with_capacity(cw * ch * 3);
                                     for y in 0..ch {
@@ -1680,9 +1742,19 @@ fn run_coordinator_loop(
                     }
                 }
             } else {
-                // Only low-rate r_DisplayInfo OCR needs frames; skip GPU capture between OCR intervals
+                // Skip blocking GPU capture on urgent HUD redraws or between capture intervals
                 let social_guard = shared.social.read();
                 pipeline.drain_lookups(&social_guard);
+                if let Some(prev) = &last_drawn_model {
+                    if settings.players_orgs_enabled {
+                        model_to_draw.brackets = prev.brackets.clone();
+                        model_to_draw.panel_entries = prev.panel_entries.clone();
+                    }
+                    if !settings.mining_disabled {
+                        model_to_draw.mining_labels = prev.mining_labels.clone();
+                    }
+                    model_to_draw.note = prev.note.clone();
+                }
             }
         }
 
@@ -1889,7 +1961,7 @@ fn run_coordinator_loop(
             );
         }
 
-        // 9. Frame rate pacing (drop capture & loop cadence aggressively when Players & Orgs is off)
+        // 9. Frame rate pacing — gate GPU capture at `target_fps` while keeping hotkey polling <= 16 ms
         let target_fps = if settings.players_orgs_enabled {
             if settings.nameplate_tracking_fps > AppSettings::TRACKING_FPS_HIGHEST {
                 120.0
@@ -1906,10 +1978,14 @@ fn run_coordinator_loop(
         } else {
             10.0
         };
-        let frame_budget = Duration::from_secs_f64(1.0 / target_fps);
+        let capture_budget_ms = 1000.0 / target_fps;
+        if capture_due_this_tick {
+            next_capture_ms = now_ms + capture_budget_ms;
+        }
+        let poll_budget = Duration::from_secs_f64((1.0 / target_fps).min(0.016));
         let elapsed = tick_start.elapsed();
-        if elapsed < frame_budget {
-            thread::sleep(frame_budget - elapsed);
+        if elapsed < poll_budget {
+            thread::sleep(poll_budget - elapsed);
         }
     }
 
@@ -2296,22 +2372,24 @@ fn project_waypoint_to_radar(
     wp: &iris_core::waypoints::Waypoint,
     live_pos_fix: &LivePositionFix,
 ) -> Option<(f64, f64)> {
-    if let (Some((_, cur_key, cur_local)), Some(wp_zone), Some(wp_local)) =
-        (&live_pos_fix.body, wp.local_zone.as_deref(), wp.local_coord)
-    {
-        if zones_match(cur_key, wp_zone) {
-            let d_m = [
-                wp_local.x - cur_local.x,
-                wp_local.y - cur_local.y,
-                wp_local.z - cur_local.z,
-            ];
-            if let Some((east, north, _)) = planetary_enu_basis(*cur_local) {
-                let de = (d_m[0] * east[0] + d_m[1] * east[1] + d_m[2] * east[2]) / 1000.0;
-                let dn = (d_m[0] * north[0] + d_m[1] * north[1] + d_m[2] * north[2]) / 1000.0;
-                return Some((de, dn));
-            } else {
-                return Some((d_m[0] / 1000.0, d_m[1] / 1000.0));
+    if let Some((_, cur_key, cur_local)) = &live_pos_fix.body {
+        if let (Some(wp_zone), Some(wp_local)) = (wp.local_zone.as_deref(), wp.local_coord) {
+            if zones_match(cur_key, wp_zone) {
+                let d_m = [
+                    wp_local.x - cur_local.x,
+                    wp_local.y - cur_local.y,
+                    wp_local.z - cur_local.z,
+                ];
+                if let Some((east, north, _)) = planetary_enu_basis(*cur_local) {
+                    let de = (d_m[0] * east[0] + d_m[1] * east[1] + d_m[2] * east[2]) / 1000.0;
+                    let dn = (d_m[0] * north[0] + d_m[1] * north[1] + d_m[2] * north[2]) / 1000.0;
+                    return Some((de, dn));
+                } else {
+                    return Some((d_m[0] / 1000.0, d_m[1] / 1000.0));
+                }
             }
+            // Pin belongs to a different planet/moon — don't project it onto our local surface ENU radar.
+            return None;
         }
     }
     live_pos_fix

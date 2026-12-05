@@ -1,16 +1,12 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod coordinator;
-mod interactive_ui;
-mod settings_ui;
 mod state;
-mod theme;
+mod tauri_commands;
 
 use chrono::Local;
 use coordinator::spawn_coordinator;
 use crossbeam_channel::unbounded;
-use eframe::egui::{self, Margin, ViewportBuilder, ViewportCommand};
-use interactive_ui::InteractiveOverlayState;
 use iris_core::config::{
     AppSettingsToml, DataPaths, DossierNotes, SocialConfig, SocialConfigToml,
 };
@@ -18,15 +14,11 @@ use iris_core::lookup::{CacheDatabase, RsiClient};
 use iris_core::waypoints::WaypointStore;
 use iris_platform::{IpcCommand, SingleInstanceIpc};
 use parking_lot::{Mutex, RwLock};
-use settings_ui::SettingsWindowState;
 use state::AppSharedState;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
-
-const APP_ICO_BYTES: &[u8] = include_bytes!("../../../assets/iris-on.ico");
+use tauri::{Manager, RunEvent, WindowEvent};
 
 #[derive(Default)]
 struct CliOptions {
@@ -163,18 +155,17 @@ fn main() -> anyhow::Result<()> {
 
     let notes = Arc::new(RwLock::new(DossierNotes::load(&paths.dossier_notes_file())));
     let cache = Arc::new(
-        CacheDatabase::open_file(&paths.cache_db_file())
-            .or_else(|e| {
-                tracing::warn!("Opening cache.db failed ({}), falling back to in-memory cache", e);
-                CacheDatabase::open_in_memory()
-            })?,
+        CacheDatabase::open_file(&paths.cache_db_file()).or_else(|e| {
+            tracing::warn!(
+                "Opening cache.db failed ({}), falling back to in-memory cache",
+                e
+            );
+            CacheDatabase::open_in_memory()
+        })?,
     );
     let rsi_client = Arc::new(RsiClient::new()?);
     let waypoints = WaypointStore::load(&paths.waypoints_file());
 
-    // Determine whether the Settings window starts visible:
-    // - Hidden if `--minimized` or if launched specifically to run an overlay action (`--toggle`, `--timed`, `--interactive`, `--save-poi`)
-    // - Visible on normal launch or `--settings`
     let action_only = matches!(
         cli.ipc_cmd,
         Some(
@@ -221,123 +212,97 @@ fn main() -> anyhow::Result<()> {
 
     spawn_coordinator(Arc::clone(&shared), ipc, coord_rx, cli.ipc_cmd);
 
-    let mut viewport = ViewportBuilder::default()
-        .with_title("SC Overlay")
-        .with_app_id("sc-overlay")
-        .with_inner_size([920.0, 620.0])
-        .with_min_inner_size([780.0, 500.0])
-        .with_visible(start_settings_open);
+    let shared_for_setup = Arc::clone(&shared);
+    let shared_for_events = Arc::clone(&shared);
 
-    if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(Arc::new(icon));
-    }
-
-    let native_options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-
-    let app_shared = Arc::clone(&shared);
-    eframe::run_native(
-        "SC Overlay",
-        native_options,
-        Box::new(move |cc| {
-            theme::install_fonts(&cc.egui_ctx);
-            app_shared.set_ui_ctx(cc.egui_ctx.clone());
-            Ok(Box::new(ScOverlayEframeApp::new(
-                app_shared,
-                start_settings_open,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("UI event loop error: {}", e))?;
-
-    Ok(())
-}
-
-struct ScOverlayEframeApp {
-    shared: Arc<AppSharedState>,
-    settings_ui: SettingsWindowState,
-    interactive_ui: InteractiveOverlayState,
-    root_visible: bool,
-}
-
-impl ScOverlayEframeApp {
-    fn new(shared: Arc<AppSharedState>, initially_visible: bool) -> Self {
-        Self {
-            shared,
-            settings_ui: SettingsWindowState::new(),
-            interactive_ui: InteractiveOverlayState::new(),
-            root_visible: initially_visible,
-        }
-    }
-}
-
-impl eframe::App for ScOverlayEframeApp {
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
-    }
-
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.shared.quit_requested.load(Ordering::Relaxed) {
-            ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
-        }
-
-        // Intercept root window [X] so SC Overlay hides to the system tray instead of exiting
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.shared.settings_open.store(false, Ordering::Relaxed);
-            self.root_visible = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        }
-
-        let want_visible = self.shared.settings_open.load(Ordering::Relaxed);
-        if want_visible != self.root_visible {
-            self.root_visible = want_visible;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(want_visible));
-            if want_visible {
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
-            }
-        }
-
-        let interactive_open = self.shared.interactive_open.load(Ordering::Relaxed);
-        if self.root_visible || interactive_open {
-            let (dark_mode, scale) = {
-                let s = self.shared.settings.read();
-                (s.settings_dark_mode, s.settings_window_scale)
-            };
-            let palette = theme::apply_theme(ctx, dark_mode, scale);
-
-            if self.root_visible {
-                let frame = egui::Frame::none()
-                    .fill(palette.bg)
-                    .inner_margin(Margin::symmetric(16.0, 12.0));
-                egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-                    self.settings_ui.render(ui, &palette, &self.shared);
+    let app = tauri::Builder::default()
+        .manage(Arc::clone(&shared))
+        .invoke_handler(tauri::generate_handler![
+            tauri_commands::get_app_snapshot,
+            tauri_commands::get_interactive_snapshot,
+            tauri_commands::toggle_overlay,
+            tauri_commands::toggle_players_orgs,
+            tauri_commands::toggle_debug_hud,
+            tauri_commands::open_interactive,
+            tauri_commands::close_interactive,
+            tauri_commands::quit_app,
+            tauri_commands::dismiss_status_banner,
+            tauri_commands::dismiss_update_banner,
+            tauri_commands::open_external_url,
+            tauri_commands::open_path,
+            tauri_commands::reload_exclusions,
+            tauri_commands::copy_to_clipboard,
+            tauri_commands::add_player,
+            tauri_commands::update_player_color,
+            tauri_commands::remove_player,
+            tauri_commands::add_org,
+            tauri_commands::update_org_color,
+            tauri_commands::remove_org,
+            tauri_commands::move_org_color_rank,
+            tauri_commands::set_orgs_main_org_only,
+            tauri_commands::set_attribute_rule,
+            tauri_commands::move_rule_color_rank,
+            tauri_commands::set_org_rules_main_org_only,
+            tauri_commands::set_no_match_color,
+            tauri_commands::save_current_waypoint,
+            tauri_commands::add_waypoint_from_coords,
+            tauri_commands::track_waypoint,
+            tauri_commands::untrack_all_waypoints,
+            tauri_commands::update_waypoint,
+            tauri_commands::delete_waypoint,
+            tauri_commands::broadcast_waypoint,
+            tauri_commands::import_waypoints_dialog,
+            tauri_commands::export_waypoints_dialog,
+            tauri_commands::generate_team_pin,
+            tauri_commands::save_team_settings,
+            tauri_commands::test_team_connection,
+            tauri_commands::copy_firebase_rules,
+            tauri_commands::update_settings,
+            tauri_commands::set_hotkey,
+            tauri_commands::trigger_timed_peek,
+            tauri_commands::show_test_overlay,
+            tauri_commands::clear_breadcrumbs,
+            tauri_commands::save_hosted_config_url,
+            tauri_commands::sync_hosted_config_now,
+            tauri_commands::import_social_config_dialog,
+            tauri_commands::export_social_config_dialog,
+            tauri_commands::refresh_cache_now,
+            tauri_commands::inspect_citizen,
+            tauri_commands::save_dossier_note,
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            if let Some(main_win) = app.get_webview_window("main") {
+                let shared_c = Arc::clone(&shared_for_setup);
+                let win_c = main_win.clone();
+                main_win.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        // Intercept root window [X] so SC Overlay hides to system tray instead of exiting
+                        api.prevent_close();
+                        shared_c.mark_settings_hidden();
+                        let _ = win_c.hide();
+                    }
                 });
             }
+            shared_for_setup.set_ui_handle(handle);
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .map_err(|e| anyhow::anyhow!("Tauri initialization error: {}", e))?;
 
-            // Secondary Interactive Overlay viewport (Shift+0) works even when Settings is hidden in tray
-            self.interactive_ui.show_if_open(ctx, &self.shared);
-            ctx.request_repaint_after(Duration::from_millis(200));
-        } else {
-            // Ensure interactive viewport tears down if it was just closed, then sleep deeply while in tray
-            self.interactive_ui.show_if_open(ctx, &self.shared);
-            ctx.request_repaint_after(Duration::from_millis(2000));
+    app.run(move |_app_handle, event| {
+        if let RunEvent::ExitRequested { api, .. } = event {
+            if !shared_for_events
+                .quit_requested
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                // Keep running in the system tray when windows are hidden
+                api.prevent_exit();
+            }
         }
-    }
-}
+    });
 
-fn load_app_icon() -> Option<egui::IconData> {
-    let img = image::load_from_memory(APP_ICO_BYTES).ok()?.into_rgba8();
-    let (width, height) = img.dimensions();
-    Some(egui::IconData {
-        rgba: img.into_raw(),
-        width,
-        height,
-    })
+    Ok(())
 }
 
 struct DualLogWriter {

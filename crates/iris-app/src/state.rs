@@ -1,12 +1,11 @@
 use chrono::Utc;
 use crossbeam_channel::Sender;
-use eframe::egui;
 use iris_core::config::{
     AppSettings, AppSettingsToml, DataPaths, DossierNotes, HostedConfigClient, SocialConfig,
     SocialConfigMerger, SocialConfigToml,
 };
 use iris_core::lookup::{CacheDatabase, NotFoundKind, RsiClient, RsiNames, RsiResult};
-use iris_core::models::{OverlayColor, WaypointPriority};
+use iris_core::models::{IntRect, OverlayColor, WaypointPriority};
 use iris_core::overlay::TestOverlayPart;
 use iris_core::pipeline::RosterEntry;
 use iris_core::team::{
@@ -15,10 +14,12 @@ use iris_core::team::{
 use iris_core::waypoints::{LivePositionFix, WaypointStore};
 use iris_platform::GameWindowInfo;
 use parking_lot::{Mutex, RwLock};
+use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 #[derive(Debug, Clone)]
 pub enum CoordinatorCommand {
@@ -43,7 +44,7 @@ pub enum CoordinatorCommand {
     ClearBreadcrumbs,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct LiveDiagnosticsSnapshot {
     pub coordinator_ticks: u64,
     pub loop_hz: f64,
@@ -66,10 +67,15 @@ pub struct LiveDiagnosticsSnapshot {
     pub active_status: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusMessage {
     pub text: String,
     pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct InteractiveOpenedPayload {
+    focus_poi: bool,
 }
 
 pub struct AppSharedState {
@@ -79,10 +85,14 @@ pub struct AppSharedState {
     pub notes: Arc<RwLock<DossierNotes>>,
     pub cache: Arc<CacheDatabase>,
     pub rsi_client: Arc<RsiClient>,
-    pub ui_ctx: Mutex<Option<egui::Context>>,
+    pub ui_handle: Mutex<Option<AppHandle>>,
     pub settings_open: AtomicBool,
+    pub settings_focus_requested: AtomicBool,
     pub interactive_open: AtomicBool,
     pub interactive_focus_poi: AtomicBool,
+    last_applied_settings_open: AtomicBool,
+    last_applied_interactive_open: AtomicBool,
+    last_emit_at: Mutex<Option<Instant>>,
     pub quit_requested: AtomicBool,
     pub sync_in_progress: AtomicBool,
     pub refresh_in_progress: AtomicBool,
@@ -125,10 +135,14 @@ impl AppSharedState {
             notes,
             cache,
             rsi_client,
-            ui_ctx: Mutex::new(None),
+            ui_handle: Mutex::new(None),
             settings_open: AtomicBool::new(start_settings_open),
+            settings_focus_requested: AtomicBool::new(start_settings_open),
             interactive_open: AtomicBool::new(false),
             interactive_focus_poi: AtomicBool::new(false),
+            last_applied_settings_open: AtomicBool::new(false),
+            last_applied_interactive_open: AtomicBool::new(false),
+            last_emit_at: Mutex::new(None),
             quit_requested: AtomicBool::new(false),
             sync_in_progress: AtomicBool::new(false),
             refresh_in_progress: AtomicBool::new(false),
@@ -176,13 +190,141 @@ impl AppSharedState {
             .ok();
     }
 
-    pub fn set_ui_ctx(&self, ctx: egui::Context) {
-        *self.ui_ctx.lock() = Some(ctx);
+    pub fn set_ui_handle(self: &Arc<Self>, handle: AppHandle) {
+        *self.ui_handle.lock() = Some(handle);
+        self.sync_ui_windows(true);
     }
 
+    pub fn mark_settings_hidden(&self) {
+        self.settings_open.store(false, Ordering::Relaxed);
+        self.last_applied_settings_open
+            .store(false, Ordering::Relaxed);
+    }
+
+    pub fn mark_interactive_hidden(&self) {
+        self.interactive_open.store(false, Ordering::Relaxed);
+        self.last_applied_interactive_open
+            .store(false, Ordering::Relaxed);
+    }
+
+    /// Synchronizes Tauri windows (`main` and `interactive`) and notifies visible webviews
+    /// whenever backend state changes. Safe to call from any background thread.
     pub fn request_repaint(&self) {
-        if let Some(ctx) = self.ui_ctx.lock().as_ref() {
-            ctx.request_repaint();
+        let Some(app) = self.ui_handle.lock().clone() else {
+            return;
+        };
+
+        if self.quit_requested.load(Ordering::Relaxed) {
+            app.exit(0);
+            return;
+        }
+
+        // Sync main settings window visibility
+        let want_settings = self.settings_open.load(Ordering::Relaxed);
+        let prev_settings = self
+            .last_applied_settings_open
+            .swap(want_settings, Ordering::Relaxed);
+        let focus_settings = self
+            .settings_focus_requested
+            .swap(false, Ordering::Relaxed);
+        if want_settings != prev_settings || (want_settings && focus_settings) {
+            let app_c = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(win) = app_c.get_webview_window("main") {
+                    if want_settings {
+                        let _ = win.unminimize();
+                        let _ = win.show();
+                        let _ = win.set_focus();
+                    } else {
+                        let _ = win.hide();
+                    }
+                }
+            });
+        }
+
+        // Sync interactive dossier / POI overlay window visibility
+        let want_interactive = self.interactive_open.load(Ordering::Relaxed);
+        let prev_interactive = self
+            .last_applied_interactive_open
+            .swap(want_interactive, Ordering::Relaxed);
+        let focus_poi = if want_interactive {
+            self.interactive_focus_poi.swap(false, Ordering::Relaxed)
+        } else {
+            false
+        };
+
+        if want_interactive != prev_interactive || (want_interactive && focus_poi) {
+            let target_rect = self.compute_interactive_rect();
+            let app_c = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if want_interactive {
+                    let win = match app_c.get_webview_window("interactive") {
+                        Some(w) => Some(w),
+                        None => create_interactive_window(&app_c),
+                    };
+                    if let Some(w) = win {
+                        let _ = w.set_position(PhysicalPosition::new(target_rect.x, target_rect.y));
+                        let _ = w.set_size(PhysicalSize::new(
+                            target_rect.width.max(640) as u32,
+                            target_rect.height.max(420) as u32,
+                        ));
+                        let _ = w.unminimize();
+                        let _ = w.show();
+                        let _ = w.set_always_on_top(true);
+                        let _ = w.set_focus();
+                        let _ = app_c.emit_to(
+                            "interactive",
+                            "interactive-opened",
+                            InteractiveOpenedPayload { focus_poi },
+                        );
+                    }
+                } else if let Some(w) = app_c.get_webview_window("interactive") {
+                    let _ = w.hide();
+                }
+            });
+        }
+
+        // Emit state-changed event (coalesced at ~60ms minimum gap) only when a window is visible
+        if want_settings || want_interactive {
+            let should_emit = {
+                let mut guard = self.last_emit_at.lock();
+                let now = Instant::now();
+                let ok = guard
+                    .map(|prev| now.duration_since(prev) >= Duration::from_millis(60))
+                    .unwrap_or(true);
+                if ok {
+                    *guard = Some(now);
+                }
+                ok
+            };
+            if should_emit {
+                let _ = app.emit("state-changed", ());
+            }
+        }
+    }
+
+    pub fn emit_state_now(&self) {
+        if let Some(app) = self.ui_handle.lock().clone() {
+            *self.last_emit_at.lock() = Some(Instant::now());
+            let _ = app.emit("state-changed", ());
+        }
+    }
+
+    fn sync_ui_windows(self: &Arc<Self>, force_emit: bool) {
+        self.request_repaint();
+        if force_emit {
+            self.emit_state_now();
+        }
+    }
+
+    fn compute_interactive_rect(&self) -> IntRect {
+        let game = self.last_game_window.read().clone();
+        if game.present && game.bounds.width >= 320 && game.bounds.height >= 240 {
+            game.bounds
+        } else if game.monitor_bounds.width >= 320 && game.monitor_bounds.height >= 240 {
+            game.monitor_bounds
+        } else {
+            IntRect::new(60, 60, 1440, 860)
         }
     }
 
@@ -191,12 +333,12 @@ impl AppSharedState {
             text: text.into(),
             is_error,
         });
-        self.request_repaint();
+        self.emit_state_now();
     }
 
     pub fn clear_status(&self) {
         *self.status_banner.write() = None;
-        self.request_repaint();
+        self.emit_state_now();
     }
 
     pub fn save_settings(&self, reset_capture: bool) {
@@ -208,6 +350,22 @@ impl AppSharedState {
                 .coordinator_tx
                 .send(CoordinatorCommand::SettingsUpdated { reset_capture });
         }
+        self.emit_state_now();
+    }
+
+    /// Persists `settings.txt` on a background thread without blocking the coordinator loop
+    /// or triggering a full hotkey/tray reload (ideal for rapid radar zoom steps).
+    pub fn save_settings_async(&self) {
+        let snap = self.settings.read().clone();
+        let path = self.paths.settings_file();
+        thread::Builder::new()
+            .name("sc-overlay-save-settings".to_string())
+            .spawn(move || {
+                if let Err(err) = AppSettingsToml::save(&path, &snap) {
+                    tracing::warn!("Async settings save failed: {}", err);
+                }
+            })
+            .ok();
         self.request_repaint();
     }
 
@@ -220,7 +378,7 @@ impl AppSharedState {
         if let Err(err) = SocialConfigToml::save(&self.paths.social_config_file(), &snap) {
             self.set_status(err, true);
         }
-        self.request_repaint();
+        self.emit_state_now();
     }
 
     pub fn save_notes(&self) {
@@ -237,7 +395,7 @@ impl AppSharedState {
         } else {
             let _ = self.coordinator_tx.send(CoordinatorCommand::WaypointsUpdated);
         }
-        self.request_repaint();
+        self.emit_state_now();
     }
 
     /// Background RSI lookup + verification when adding a player or inspecting a handle in Dossier.
@@ -291,7 +449,6 @@ impl AppSharedState {
                 match shared.rsi_client.fetch_player_orgs(&canonical) {
                     RsiResult::Found(mut p_orgs) => {
                         found_any = true;
-                        // Enrich affiliate orgs if already cached or fetch org pages
                         for m in &mut p_orgs.orgs {
                             if let Some(sid) = m.sid.clone() {
                                 if let Some(cached_org) = shared.cache.get_org(&sid) {
@@ -338,7 +495,6 @@ impl AppSharedState {
                     RsiResult::Failed(_) => {}
                 }
 
-                // Canonicalize casing in social-config if listed
                 {
                     let mut social = shared.social.write();
                     let mut updated_case = false;
@@ -374,7 +530,7 @@ impl AppSharedState {
                         );
                     }
                 } else {
-                    shared.request_repaint();
+                    shared.emit_state_now();
                 }
             })
             .ok();
@@ -408,10 +564,7 @@ impl AppSharedState {
                         shared
                             .cache
                             .record_not_found(NotFoundKind::Org, &sid, "ui", Utc::now());
-                    shared.set_status(
-                        format!("Org [{}] was not found on RSI.", sid),
-                        true,
-                    );
+                    shared.set_status(format!("Org [{}] was not found on RSI.", sid), true);
                 }
                 RsiResult::Failed(err) => {
                     shared.set_status(
@@ -432,6 +585,7 @@ impl AppSharedState {
         {
             return;
         }
+        self.emit_state_now();
         let (url, last_hash, mode) = {
             let s = self.settings.read();
             (
@@ -444,6 +598,8 @@ impl AppSharedState {
             self.sync_in_progress.store(false, Ordering::SeqCst);
             if manual {
                 self.set_status("Enter an https:// Hosted Config URL first.", true);
+            } else {
+                self.emit_state_now();
             }
             return;
         }
@@ -461,6 +617,7 @@ impl AppSharedState {
                             shared.set_status(format!("Hosted sync failed: {}", err), true);
                         } else {
                             tracing::warn!("Auto hosted config sync failed: {}", err);
+                            shared.emit_state_now();
                         }
                     }
                     Ok((_raw_txt, hash, remote_cfg)) => {
@@ -476,8 +633,9 @@ impl AppSharedState {
                         }
 
                         if mode == iris_core::config::ImportMode::BackupExisting {
-                            let _ =
-                                SocialConfigMerger::backup_existing(&shared.paths.social_config_file());
+                            let _ = SocialConfigMerger::backup_existing(
+                                &shared.paths.social_config_file(),
+                            );
                         }
                         let merged = {
                             let local = shared.social.read();
@@ -522,6 +680,7 @@ impl AppSharedState {
         {
             return;
         }
+        self.emit_state_now();
         let shared = Arc::clone(self);
         thread::Builder::new()
             .name("sc-overlay-cache-refresh".to_string())
@@ -616,17 +775,57 @@ impl AppSharedState {
                 if clean_tag != env!("CARGO_PKG_VERSION") && !clean_tag.is_empty() {
                     *shared.update_available.write() =
                         Some((tag.to_string(), html_url.to_string()));
-                    shared.request_repaint();
+                    shared.emit_state_now();
                 }
             })
             .ok();
     }
 }
 
+fn create_interactive_window(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let builder = WebviewWindowBuilder::new(
+        app,
+        "interactive",
+        WebviewUrl::App("index.html#interactive".into()),
+    )
+    .title("SC Overlay — Interactive Dossier")
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .resizable(false)
+    .shadow(false)
+    .visible(false);
+
+    match builder.build() {
+        Ok(win) => {
+            let app_c = app.clone();
+            let win_c = win.clone();
+            win.on_window_event(move |event| {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    if let Some(state) = app_c.try_state::<Arc<AppSharedState>>() {
+                        state.mark_interactive_hidden();
+                    }
+                    let _ = win_c.hide();
+                }
+            });
+            Some(win)
+        }
+        Err(e) => {
+            tracing::error!("Failed to create interactive dossier window: {}", e);
+            None
+        }
+    }
+}
+
 pub fn build_team_sync_config(s: &AppSettings, member_id: &str) -> TeamSyncConfig {
     let custom_url = s.team_firebase_url.trim();
     let (firebase_url, firebase_api_key) = if !custom_url.is_empty() {
-        (custom_url.to_string(), s.team_firebase_api_key.trim().to_string())
+        (
+            custom_url.to_string(),
+            s.team_firebase_api_key.trim().to_string(),
+        )
     } else {
         (
             iris_core::team::embedded_firebase_url().to_string(),
@@ -644,4 +843,3 @@ pub fn build_team_sync_config(s: &AppSettings, member_id: &str) -> TeamSyncConfi
         breadcrumb_ttl_hours: s.team_breadcrumb_ttl_hours,
     }
 }
-
