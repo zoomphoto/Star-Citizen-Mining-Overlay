@@ -1,12 +1,12 @@
-name: CI & Cross-Platform Build
+name: Release Build & Publish
 
 on:
   push:
-    branches: [main]
     tags: ["v*"]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -54,15 +54,16 @@ jobs:
           Write-Host $hlp
           if (-not $ver.Contains("sc-overlay")) { throw "Missing version output" }
 
+      - name: Package Windows bundle
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/sc-overlay-windows-x86_64 | Out-Null
+          Copy-Item target/release/sc-overlay.exe, LICENSE, THIRD-PARTY-NOTICES.md, README.md -Destination dist/sc-overlay-windows-x86_64/
+
       - name: Upload Windows release artifact
         uses: actions/upload-artifact@v4
         with:
           name: sc-overlay-windows-x86_64
-          path: |
-            target/release/sc-overlay.exe
-            LICENSE
-            THIRD-PARTY-NOTICES.md
-            README.md
+          path: dist/sc-overlay-windows-x86_64/
 
   linux:
     name: Bazzite / Fedora / Linux (x86_64-unknown-linux-gnu)
@@ -137,3 +138,71 @@ jobs:
         with:
           name: sc-overlay-linux-x86_64
           path: dist/sc-overlay-linux-x86_64/
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Windows build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sc-overlay-windows-x86_64
+          path: release-stage/sc-overlay-windows-x86_64
+
+      - name: Download Linux build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: sc-overlay-linux-x86_64
+          path: release-stage/sc-overlay-linux-x86_64
+
+      - name: Package release archives and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+
+          # Restore executable bits stripped by artifact upload/download
+          chmod +x release-stage/sc-overlay-linux-x86_64/sc-overlay \
+                   release-stage/sc-overlay-linux-x86_64/packaging/linux/install-bazzite.sh
+
+          # Windows: standalone exe + zip bundle
+          cp release-stage/sc-overlay-windows-x86_64/sc-overlay.exe \
+             "release-assets/sc-overlay-${TAG}-windows-x86_64.exe"
+          (cd release-stage && zip -r "../release-assets/sc-overlay-${TAG}-windows-x86_64.zip" sc-overlay-windows-x86_64)
+
+          # Linux: tar.gz bundle (includes Bazzite installer & desktop entry)
+          tar -czf "release-assets/sc-overlay-${TAG}-linux-x86_64.tar.gz" \
+            -C release-stage sc-overlay-linux-x86_64
+
+          # SHA256 checksums for all release assets
+          (cd release-assets && sha256sum * > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --repo "$GH_REPO" --clobber
+          elif [[ "$TAG" == *-* ]]; then
+            gh release create "$TAG" release-assets/* \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "SC Overlay ${TAG}" \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GH_REPO" \
+              --verify-tag \
+              --title "SC Overlay ${TAG}" \
+              --generate-notes
+          fi
