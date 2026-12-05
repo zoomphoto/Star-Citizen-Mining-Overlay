@@ -35,9 +35,9 @@ export const Button: React.FC<ButtonProps> = ({
     "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50 disabled:opacity-45 disabled:pointer-events-none cursor-pointer whitespace-nowrap";
 
   const sizes: Record<NonNullable<ButtonProps["size"]>, string> = {
-    xs: "h-6 px-2 text-[11px]",
-    sm: "h-7 px-2.5 text-xs",
-    md: "h-8 px-3 text-xs",
+    xs: "h-7 px-2.5 text-xs",
+    sm: "h-8 px-3 text-xs",
+    md: "h-9 px-3.5 text-sm",
   };
 
   const variants: Record<NonNullable<ButtonProps["variant"]>, string> = {
@@ -72,7 +72,7 @@ export const TextInput = React.forwardRef<
 >(({ className = "", ...rest }, ref) => (
   <input
     ref={ref}
-    className={`h-7 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-cyan-500/60 focus:outline-none focus:ring-2 focus:ring-cyan-500/15 disabled:opacity-50 ${className}`}
+    className={`h-8 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-cyan-500/60 focus:outline-none focus:ring-2 focus:ring-cyan-500/15 disabled:opacity-50 ${className}`}
     {...rest}
   />
 ));
@@ -88,7 +88,7 @@ export const Select: React.FC<React.SelectHTMLAttributes<HTMLSelectElement>> = (
   ...rest
 }) => (
   <select
-    className={`h-7 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:border-cyan-500/60 focus:outline-none focus:ring-2 focus:ring-cyan-500/15 disabled:opacity-50 cursor-pointer ${className}`}
+    className={`h-8 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2.5 text-xs text-[var(--text-primary)] transition-colors hover:border-[var(--border-strong)] focus:border-cyan-500/60 focus:outline-none focus:ring-2 focus:ring-cyan-500/15 disabled:opacity-50 cursor-pointer ${className}`}
     {...rest}
   >
     {children}
@@ -128,15 +128,15 @@ export const Toggle: React.FC<ToggleProps> = ({
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`relative mt-0.5 inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50 cursor-pointer ${
+      className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50 cursor-pointer ${
         checked
           ? "bg-cyan-500 border-cyan-500"
           : "bg-[var(--bg-elevated)] border-[var(--border-strong)]"
       }`}
     >
       <span
-        className={`inline-block h-3 w-3 rounded-full bg-white shadow-xs transition-transform duration-150 ${
-          checked ? "translate-x-3" : "translate-x-0.5"
+        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform duration-150 ${
+          checked ? "translate-x-4" : "translate-x-0.5"
         }`}
       />
     </button>
@@ -181,11 +181,11 @@ export const SectionCard: React.FC<SectionCardProps> = ({
   >
     <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-4 py-2.5">
       <div className="min-w-0">
-        <h3 className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-secondary)]">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--text-primary)]">
           {title}
         </h3>
         {subtitle && (
-          <p className="text-[11px] text-[var(--text-muted)] mt-0.5">{subtitle}</p>
+          <p className="text-xs text-[var(--text-muted)] mt-0.5">{subtitle}</p>
         )}
       </div>
       {right && <div className="flex items-center gap-2 shrink-0">{right}</div>}
@@ -237,14 +237,14 @@ export const ColorPicker: React.FC<ColorPickerProps> = ({
   }, [open]);
 
   const currentHex = value ? colorHex(value, isDark) : undefined;
-  const heightCls = size === "xs" ? "h-6 px-2 text-[11px]" : "h-7 px-2.5 text-xs";
+  const heightCls = size === "xs" ? "h-7 px-2.5 text-xs" : "h-8 px-3 text-xs";
 
   return (
     <div ref={ref} className="relative inline-block">
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className={`inline-flex items-center justify-between gap-2 min-w-[96px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] transition-colors cursor-pointer ${heightCls}`}
+        className={`inline-flex items-center justify-between gap-2 min-w-[108px] rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] transition-colors cursor-pointer ${heightCls}`}
       >
         <span className="inline-flex items-center gap-1.5 font-medium">
           {value ? (
@@ -445,7 +445,7 @@ export const HotkeyRecorder: React.FC<HotkeyRecorderProps> = ({ value, onRecord 
     <button
       type="button"
       onClick={() => setRecording((r) => !r)}
-      className={`h-7 min-w-[140px] rounded-md border px-2.5 text-xs font-mono-tabular transition-all cursor-pointer ${
+      className={`h-8 min-w-[152px] rounded-md border px-3 text-xs font-mono-tabular transition-all cursor-pointer ${
         recording
           ? "border-cyan-500 bg-cyan-500/15 text-cyan-400 ring-2 ring-cyan-500/20"
           : "border-[var(--border-subtle)] bg-[var(--bg-app)] text-[var(--text-primary)] hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"

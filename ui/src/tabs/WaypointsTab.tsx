@@ -320,13 +320,13 @@ export const WaypointsTab: React.FC<WaypointsTabProps> = ({
       )}
 
       {/* Count line */}
-      <div className="px-0.5 text-[11px] text-[var(--text-muted)]">
-        Showing <strong className="text-[var(--text-secondary)]">{filtered.length}</strong> of{" "}
-        <strong className="text-[var(--text-secondary)]">
+      <div className="px-0.5 text-xs text-[var(--text-secondary)]">
+        Showing <strong className="text-[var(--text-primary)]">{filtered.length}</strong> of{" "}
+        <strong className="text-[var(--text-primary)]">
           {snapshot.waypoints.length}
         </strong>{" "}
         saved POIs — stored in{" "}
-        <code className="font-mono-tabular">Config/waypoints.json</code>
+        <code className="font-mono-tabular text-[var(--text-primary)]">Config/waypoints.json</code>
       </div>
 
       {/* Waypoints List */}
@@ -432,7 +432,7 @@ export const WaypointsTab: React.FC<WaypointsTabProps> = ({
                         style={{ backgroundColor: hex }}
                       />
                       <span
-                        className="text-xs font-semibold truncate"
+                        className="text-sm font-semibold truncate"
                         style={{ color: hex }}
                       >
                         {wp.name}

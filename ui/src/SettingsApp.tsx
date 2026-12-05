@@ -198,18 +198,18 @@ export const SettingsApp: React.FC = () => {
   return (
     <div className="flex h-full w-full bg-[var(--bg-app)] text-[var(--text-primary)] overflow-hidden">
       {/* Left Sidebar (Linear-inspired minimal navigation) */}
-      <aside className="flex w-56 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+      <aside className="flex w-64 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
         {/* Brand Header */}
-        <div className="flex items-center justify-between px-4 h-12 border-b border-[var(--border-subtle)]">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="flex h-6 w-6 items-center justify-center rounded-md bg-cyan-500/15 border border-cyan-500/30 text-cyan-500 shrink-0">
-              <Layers className="h-3.5 w-3.5" />
+        <div className="flex items-center justify-between px-4 h-14 border-b border-[var(--border-subtle)]">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-cyan-500/15 border border-cyan-500/35 text-cyan-400 shrink-0">
+              <Layers className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <div className="text-xs font-semibold tracking-tight leading-none truncate">
+              <div className="text-sm font-semibold tracking-tight leading-none truncate text-[var(--text-primary)]">
                 SC Overlay
               </div>
-              <div className="text-[10px] font-mono-tabular text-[var(--text-muted)] mt-0.5">
+              <div className="text-[11px] font-mono-tabular text-[var(--text-muted)] mt-0.5">
                 v{snapshot.version}
               </div>
             </div>
@@ -232,7 +232,7 @@ export const SettingsApp: React.FC = () => {
         </div>
 
         {/* Navigation Links */}
-        <nav className="flex-1 overflow-y-auto px-2.5 py-3 flex flex-col gap-0.5">
+        <nav className="flex-1 overflow-y-auto px-3 py-3 flex flex-col gap-1">
           {navItems.map((item) => {
             const active = activeTab === item.id;
             return (
@@ -240,24 +240,24 @@ export const SettingsApp: React.FC = () => {
                 key={item.id}
                 type="button"
                 onClick={() => setActiveTab(item.id)}
-                className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                className={`flex w-full items-center justify-between gap-2 rounded-md px-3 py-2 text-sm font-medium transition-colors cursor-pointer ${
                   active
                     ? "bg-[var(--bg-hover)] text-[var(--text-primary)] shadow-2xs"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/60 hover:text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]/65 hover:text-[var(--text-primary)]"
                 }`}
               >
-                <span className="flex items-center gap-2 min-w-0">
-                  <span className={active ? "text-cyan-500" : "text-[var(--text-muted)]"}>
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <span className={active ? "text-cyan-400" : "text-[var(--text-muted)]"}>
                     {item.icon}
                   </span>
                   <span className="truncate">{item.label}</span>
                 </span>
                 {item.badge !== undefined && (
                   <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono-tabular leading-none ${
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-mono-tabular leading-none ${
                       item.badgeAccent
-                        ? "bg-emerald-500/15 text-emerald-500 font-semibold"
-                        : "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+                        ? "bg-emerald-500/18 text-emerald-400 font-semibold"
+                        : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
                     }`}
                   >
                     {item.badge}
@@ -270,12 +270,12 @@ export const SettingsApp: React.FC = () => {
           <div className="my-2.5 h-px bg-[var(--border-subtle)]" />
 
           {/* Quick Overlay Toggles */}
-          <div className="px-2 py-1 flex flex-col gap-2.5">
-            <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+          <div className="px-2 py-1 flex flex-col gap-3">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
               Live Controls
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--text-secondary)]">
+              <span className="text-xs font-medium text-[var(--text-primary)]">
                 Overlay Active
               </span>
               <Toggle
@@ -287,7 +287,7 @@ export const SettingsApp: React.FC = () => {
               />
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--text-secondary)]">
+              <span className="text-xs font-medium text-[var(--text-primary)]">
                 Players &amp; Orgs
               </span>
               <Toggle
@@ -300,7 +300,7 @@ export const SettingsApp: React.FC = () => {
               />
             </div>
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[var(--text-secondary)]">
+              <span className="text-xs font-medium text-[var(--text-primary)]">
                 Debug HUD
               </span>
               <Toggle
@@ -316,28 +316,28 @@ export const SettingsApp: React.FC = () => {
         </nav>
 
         {/* Sidebar Footer Actions */}
-        <div className="border-t border-[var(--border-subtle)] p-2.5 flex flex-col gap-1.5">
+        <div className="border-t border-[var(--border-subtle)] p-3 flex flex-col gap-1.5">
           <Button
             variant="secondary"
             className="w-full justify-between"
             onClick={() => api.openInteractive(false)}
           >
-            <span className="inline-flex items-center gap-1.5">
-              <ScanEye className="h-3.5 w-3.5 text-cyan-500" />
+            <span className="inline-flex items-center gap-2">
+              <ScanEye className="h-4 w-4 text-cyan-400" />
               Interactive Dossier
             </span>
-            <kbd className="rounded bg-[var(--bg-app)] px-1 py-0.5 text-[10px] font-mono-tabular text-[var(--text-muted)]">
+            <kbd className="rounded bg-[var(--bg-app)] px-1.5 py-0.5 text-[11px] font-mono-tabular text-[var(--text-secondary)]">
               {s.hotkey_interactive_overlay}
             </kbd>
           </Button>
           <Button
             variant="ghost"
-            size="xs"
-            className="w-full justify-start text-[var(--text-muted)] hover:text-red-500"
+            size="sm"
+            className="w-full justify-start text-[var(--text-secondary)] hover:text-red-400"
             title="Exit SC Overlay completely (closing the window minimizes to system tray)"
             onClick={() => api.quitApp()}
           >
-            <Power className="h-3 w-3" />
+            <Power className="h-3.5 w-3.5" />
             Quit SC Overlay
           </Button>
         </div>
@@ -346,14 +346,14 @@ export const SettingsApp: React.FC = () => {
       {/* Main Content Area */}
       <div className="flex flex-1 flex-col min-w-0 h-full overflow-hidden">
         {/* Slim Top Status Header */}
-        <header className="flex h-12 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5">
           <div className="flex items-center gap-3 min-w-0">
-            <h1 className="text-sm font-semibold tracking-tight truncate">
+            <h1 className="text-base font-semibold tracking-tight truncate text-[var(--text-primary)]">
               {navItems.find((n) => n.id === activeTab)?.label}
             </h1>
-            <div className="h-3.5 w-px bg-[var(--border-subtle)]" />
-            <div className="inline-flex items-center gap-1.5 text-xs min-w-0">
-              <span className={`h-2 w-2 rounded-full shrink-0 ${gameStatusDot}`} />
+            <div className="h-4 w-px bg-[var(--border-subtle)]" />
+            <div className="inline-flex items-center gap-2 text-xs min-w-0">
+              <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${gameStatusDot}`} />
               <span className={`truncate font-medium ${gameStatusText}`}>
                 {game.state_label}
               </span>
@@ -361,10 +361,10 @@ export const SettingsApp: React.FC = () => {
           </div>
 
           <div
-            className="inline-flex items-center gap-1.5 font-mono-tabular text-[11px] text-[var(--text-muted)] shrink-0"
+            className="inline-flex items-center gap-1.5 font-mono-tabular text-xs text-[var(--text-secondary)] shrink-0"
             title="Live background coordinator heartbeat"
           >
-            <Activity className="h-3 w-3 text-cyan-500/80" />
+            <Activity className="h-3.5 w-3.5 text-cyan-400" />
             <span>
               #{String(snapshot.diagnostics.coordinator_ticks % 10000).padStart(4, "0")}
             </span>

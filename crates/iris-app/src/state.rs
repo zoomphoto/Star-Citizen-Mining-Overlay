@@ -353,6 +353,22 @@ impl AppSharedState {
         self.emit_state_now();
     }
 
+    /// Persists `settings.txt` on a background thread without blocking the coordinator loop
+    /// or triggering a full hotkey/tray reload (ideal for rapid radar zoom steps).
+    pub fn save_settings_async(&self) {
+        let snap = self.settings.read().clone();
+        let path = self.paths.settings_file();
+        thread::Builder::new()
+            .name("sc-overlay-save-settings".to_string())
+            .spawn(move || {
+                if let Err(err) = AppSettingsToml::save(&path, &snap) {
+                    tracing::warn!("Async settings save failed: {}", err);
+                }
+            })
+            .ok();
+        self.request_repaint();
+    }
+
     pub fn save_social(&self) {
         let snap = {
             let mut guard = self.social.write();

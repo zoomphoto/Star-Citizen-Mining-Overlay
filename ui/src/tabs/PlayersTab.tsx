@@ -58,9 +58,9 @@ export const PlayersTab: React.FC<PlayersTabProps> = ({
       />
 
       {/* Add & Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-[var(--text-muted)]">Handle</span>
+      <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="text-xs font-medium text-[var(--text-primary)]">Handle</span>
           <TextInput
             value={newHandle}
             onChange={(e) => setNewHandle(e.target.value)}
@@ -68,7 +68,7 @@ export const PlayersTab: React.FC<PlayersTabProps> = ({
               if (e.key === "Enter") handleAdd();
             }}
             placeholder="Star Citizen handle…"
-            className="w-52"
+            className="w-56"
           />
           <ColorPicker
             value={newColor}
@@ -76,35 +76,35 @@ export const PlayersTab: React.FC<PlayersTabProps> = ({
             isDark={isDark}
           />
           <Button variant="primary" onClick={handleAdd}>
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-4 w-4" />
             Add Player
           </Button>
         </div>
 
         <div className="relative">
-          <Search className="h-3.5 w-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className="h-4 w-4 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <TextInput
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder="Filter players…"
-            className="w-48 pl-7"
+            className="w-52 pl-8"
           />
         </div>
       </div>
 
       {/* Subheader count */}
-      <div className="flex items-center justify-between px-0.5 text-[11px] text-[var(--text-muted)]">
+      <div className="flex items-center justify-between px-0.5 text-xs text-[var(--text-secondary)]">
         <span>
           Showing{" "}
-          <strong className="text-[var(--text-secondary)]">
+          <strong className="text-[var(--text-primary)]">
             {filtered.length}
           </strong>{" "}
           of{" "}
-          <strong className="text-[var(--text-secondary)]">
+          <strong className="text-[var(--text-primary)]">
             {snapshot.players_enriched.length}
           </strong>{" "}
           listed players — Tier 1 highest priority, renders{" "}
-          <code className="font-mono-tabular text-[var(--text-secondary)]">
+          <code className="font-mono-tabular text-[var(--text-primary)]">
             {"{ }"}
           </code>{" "}
           curly brackets
@@ -132,33 +132,33 @@ export const PlayersTab: React.FC<PlayersTabProps> = ({
             return (
               <div
                 key={entry.handle}
-                className="flex items-center justify-between gap-3 px-3.5 py-2 hover:bg-[var(--bg-hover)]/50 transition-colors"
+                className="flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)]/50 transition-colors"
               >
-                <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-3 min-w-0">
                   <span
-                    className="h-2 w-2 rounded-full shrink-0"
+                    className="h-2.5 w-2.5 rounded-full shrink-0"
                     style={{ backgroundColor: hex }}
                   />
                   <span
-                    className="font-mono-tabular text-xs font-semibold truncate"
+                    className="text-sm font-semibold tracking-tight truncate"
                     style={{ color: hex }}
                   >
                     {`{${entry.handle}}`}
                   </span>
                   {entry.main_org_text && (
-                    <span className="text-[11px] text-[var(--text-muted)] truncate">
+                    <span className="text-xs text-[var(--text-secondary)] truncate">
                       {entry.main_org_text}
                     </span>
                   )}
                   {entry.has_note && (
-                    <span className="inline-flex items-center gap-1 rounded bg-cyan-500/12 px-1.5 py-0.5 text-[10px] font-medium text-cyan-600 dark:text-cyan-400 shrink-0">
-                      <FileText className="h-2.5 w-2.5" />
+                    <span className="inline-flex items-center gap-1 rounded bg-cyan-500/15 px-2 py-0.5 text-xs font-medium text-cyan-400 shrink-0">
+                      <FileText className="h-3 w-3" />
                       Note
                     </span>
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-2 shrink-0">
                   <ColorPicker
                     value={entry.color}
                     size="xs"
@@ -173,6 +173,7 @@ export const PlayersTab: React.FC<PlayersTabProps> = ({
                   <Button
                     variant="ghost"
                     size="xs"
+                    className="text-[var(--text-primary)]"
                     title="Open RSI Citizen Profile"
                     onClick={() =>
                       api.openExternalUrl(
@@ -181,19 +182,19 @@ export const PlayersTab: React.FC<PlayersTabProps> = ({
                     }
                   >
                     RSI
-                    <ExternalLink className="h-3 w-3" />
+                    <ExternalLink className="h-3.5 w-3.5" />
                   </Button>
                   <Button
                     variant="ghost"
                     size="xs"
                     title="Remove player"
-                    className="hover:text-red-500"
+                    className="text-[var(--text-secondary)] hover:text-red-400"
                     onClick={async () => {
                       await api.removePlayer(entry.handle);
                       onRefresh();
                     }}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
               </div>

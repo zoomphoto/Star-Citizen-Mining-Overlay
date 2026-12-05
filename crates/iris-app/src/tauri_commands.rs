@@ -910,11 +910,33 @@ pub fn add_waypoint_from_coords(
     priority: WaypointPriority,
     broadcast: bool,
 ) -> Result<(), String> {
-    let Some(coord) = SpaceCoord::parse_showlocation(&coords_text)
-        .or_else(|| SpaceCoord::parse_display_info(&coords_text).map(|(c, _)| c))
-    else {
+    let telem = SpaceCoord::parse_display_info_telemetry(&coords_text);
+    let parsed_showloc = SpaceCoord::parse_showlocation(&coords_text);
+
+    let (coord, local_body, zone_label) = if let Some((disp, key, body_c)) = telem.body {
+        // Pasted r_DisplayInfo text with a planetary Object Container line!
+        let root_c = parsed_showloc
+            .or_else(|| telem.root.map(|(c, _)| c))
+            .unwrap_or(body_c);
+        (root_c, Some((key, body_c)), Some(disp))
+    } else if let Some(c) = parsed_showloc.or_else(|| telem.root.map(|(c, _)| c)) {
+        // If the user pasted /showlocation coordinates matching our current live planetary fix
+        // (within 500 m), automatically anchor the pin to that planet so it rotates with it.
+        let live_fix = shared.last_position_fix.read().clone();
+        let matched_local = match (&live_fix.root, &live_fix.body) {
+            (Some(live_r), Some((disp, key, body_c))) if live_r.distance_m(&c) <= 500.0 => {
+                Some((disp.clone(), key.clone(), *body_c))
+            }
+            _ => None,
+        };
+        if let Some((disp, key, body_c)) = matched_local {
+            (c, Some((key, body_c)), Some(disp))
+        } else {
+            (c, None, telem.display_zone)
+        }
+    } else {
         let msg =
-            "Could not parse coordinates. Paste a /showlocation line (x:... y:... z:...).";
+            "Could not parse coordinates. Paste a /showlocation line (x:... y:... z:...) or r_DisplayInfo Zone/Pos lines.";
         shared.set_status(msg, true);
         return Err(msg.to_string());
     };
@@ -932,9 +954,9 @@ pub fn add_waypoint_from_coords(
 
     let wp = shared.waypoints.write().add_point_full(
         coord,
-        None,
+        local_body,
         opt_name,
-        None,
+        zone_label,
         None,
         Some(color),
         priority,
@@ -948,7 +970,11 @@ pub fn add_waypoint_from_coords(
             .coordinator_tx
             .send(CoordinatorCommand::BroadcastExistingPoi(wp.id));
     } else {
-        shared.set_status(format!("Added POI \"{}\".", wp.name), false);
+        let lock_badge = match wp.local_zone.as_deref() {
+            Some(z) => format!(" [ZONE LOCK: {}]", z.to_ascii_uppercase()),
+            None => String::new(),
+        };
+        shared.set_status(format!("Added POI \"{}\"{}.", wp.name, lock_badge), false);
     }
     Ok(())
 }

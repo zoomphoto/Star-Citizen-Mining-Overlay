@@ -743,17 +743,17 @@ export const InteractiveApp: React.FC = () => {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-baseline gap-2.5">
                       <h2
-                        className="font-mono-tabular text-xl font-bold tracking-tight"
+                        className="text-2xl font-bold tracking-tight"
                         style={{ color: colorHex(dossier.color, true) }}
                       >
                         {formatBracketedHandle(dossier.handle, dossier.match_kind)}
                       </h2>
                       {dossier.moniker && (
-                        <span className="text-xs text-zinc-400">
+                        <span className="text-sm text-zinc-200">
                           &ldquo;{dossier.moniker}&rdquo;
                         </span>
                       )}
-                      <span className="font-mono-tabular text-xs text-zinc-500">
+                      <span className="font-mono-tabular text-xs text-zinc-300">
                         UEE {dossier.citizen_record ? `#${dossier.citizen_record}` : "No Record"}
                       </span>
                     </div>
@@ -834,20 +834,20 @@ export const InteractiveApp: React.FC = () => {
                           }}
                         >
                           <div
-                            className="text-xs font-semibold truncate"
+                            className="text-sm font-semibold truncate"
                             style={{
-                              color: obox.is_deciding ? accentHex : "#eceef2",
+                              color: obox.is_deciding ? accentHex : "#ffffff",
                             }}
                           >
                             {obox.title}
                           </div>
                           {obox.full_name && (
-                            <div className="text-xs text-zinc-300 truncate mt-0.5">
+                            <div className="text-xs text-zinc-100 truncate mt-0.5">
                               {obox.full_name}
                             </div>
                           )}
                           {meta.length > 0 && (
-                            <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                            <div className="text-xs text-zinc-300 truncate mt-0.5">
                               {meta.join(" • ")}
                             </div>
                           )}
@@ -872,7 +872,7 @@ export const InteractiveApp: React.FC = () => {
                     maxLength={4000}
                     onChange={(e) => handleNoteChange(e.target.value)}
                     placeholder="Write persistent intelligence notes for this citizen (first line appears on the live HUD side panel; linked across handle renames via UEE Citizen Record #)…"
-                    className="flex-1 min-h-[110px] w-full resize-none rounded-lg border border-white/10 bg-zinc-950/80 p-3 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-cyan-500/60 focus:outline-none focus:ring-2 focus:ring-cyan-500/15"
+                    className="flex-1 min-h-[110px] w-full resize-none rounded-lg border border-white/15 bg-zinc-950/85 p-3.5 text-sm text-white placeholder:text-zinc-400 focus:border-cyan-500/60 focus:outline-none focus:ring-2 focus:ring-cyan-500/15"
                   />
                 </div>
               </div>

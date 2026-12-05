@@ -1,4 +1,6 @@
-use crate::breadcrumbs::{normalize_zone_key, planetary_enu_basis, zones_match, SpaceCoord};
+use crate::breadcrumbs::{
+    canonical_zone_display, normalize_zone_key, planetary_enu_basis, zones_match, SpaceCoord,
+};
 use crate::config::AtomicFile;
 use crate::models::{OverlayColor, WaypointOverlayInfo, WaypointPriority};
 use chrono::{DateTime, Utc};
@@ -134,6 +136,16 @@ impl WaypointStore {
         };
         if store.next_seq == 0 {
             store.next_seq = (store.waypoints.len() as u64) + 1;
+        }
+        // Upgrade any legacy OCR-mangled planetary zone keys (e.g. "hursto", "OOC_Stanton_1_Hurston")
+        // to canonical body keys ("hurston") so saved pins always match live planetary telemetry.
+        for wp in &mut store.waypoints {
+            if let Some(ref z) = wp.local_zone {
+                let norm = normalize_zone_key(z);
+                if !norm.is_empty() && norm != *z {
+                    wp.local_zone = Some(norm);
+                }
+            }
         }
         // Clear dangling active/tracked ids if they were manually removed from JSON
         if let Some(active_id) = store.active_waypoint_id.as_deref() {
@@ -519,12 +531,12 @@ impl WaypointStore {
         if trimmed.is_empty() {
             return Err("Waypoint JSON is empty.".to_string());
         }
-        let incoming: Vec<Waypoint> = if let Ok(store) = serde_json::from_str::<WaypointStore>(trimmed) {
-            store.waypoints
+        let incoming: Vec<Waypoint> = if let Ok(single) = serde_json::from_str::<Waypoint>(trimmed) {
+            vec![single]
         } else if let Ok(list) = serde_json::from_str::<Vec<Waypoint>>(trimmed) {
             list
-        } else if let Ok(single) = serde_json::from_str::<Waypoint>(trimmed) {
-            vec![single]
+        } else if let Ok(store) = serde_json::from_str::<WaypointStore>(trimmed) {
+            store.waypoints
         } else {
             return Err("Unrecognized waypoint JSON format.".to_string());
         };
@@ -540,6 +552,12 @@ impl WaypointStore {
                 let seq = self.next_seq.max(1);
                 self.next_seq = seq + 1;
                 wp.name = format!("POI #{}", seq);
+            }
+            if let Some(ref z) = wp.local_zone {
+                let norm = normalize_zone_key(z);
+                if !norm.is_empty() {
+                    wp.local_zone = Some(norm);
+                }
             }
             if !self.waypoints.iter().any(|existing| existing.id == wp.id) {
                 self.waypoints.push(wp);
@@ -883,6 +901,11 @@ impl WaypointGuidance {
         }
         if let Some(ref zl) = zone_lock {
             parts.push(format!("ZONE {}", zl.to_ascii_uppercase()));
+        } else if let Some(ref wp_lz) = wp.local_zone {
+            let disp = canonical_zone_display(wp_lz);
+            if !disp.is_empty() {
+                parts.push(format!("ON {}", disp.to_ascii_uppercase()));
+            }
         }
         if let Some(ref author) = wp.created_by {
             if !author.trim().is_empty() {

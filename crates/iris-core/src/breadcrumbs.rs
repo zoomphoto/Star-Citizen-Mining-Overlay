@@ -15,15 +15,311 @@ pub struct DisplayInfoTelemetry {
     /// plus whether both lines agreed within 5 km.
     pub root: Option<(SpaceCoord, bool)>,
     /// Innermost rotating planet/moon container (`display_name`, `normalized_key`, `coord_m`),
-    /// e.g. `("pyr06", "pyro6", SpaceCoord)` — stationary relative to that planet/moon & its orbital stations.
+    /// e.g. `("Hurston", "hurston", SpaceCoord)` or `("pyr06", "pyro6", SpaceCoord)` — stationary
+    /// relative to that planet/moon & its orbital stations.
     pub body: Option<(String, String, SpaceCoord)>,
+    /// Planetary-scale local coordinates whose zone label was truncated by OCR to a generic
+    /// Object Container prefix (e.g. `"OOC"` or `"OOC Stanton"`). Used only to preserve continuity
+    /// of an already-locked body or confirm a pending concrete body — never persisted as `"ooc"`.
+    pub body_ambiguous: Option<SpaceCoord>,
     /// Most specific human-readable zone label seen (for display/tagging).
     pub display_zone: Option<String>,
 }
 
-/// Normalizes a Star Citizen body zone name for resilient OCR matching (e.g. `"pyr06"` == `"pyro6"`,
-/// `"Hurst0n"` == `"hurston"`). Keeps digits `1..9` intact while folding `'0'` -> `'o'`.
-pub fn normalize_zone_key(raw: &str) -> String {
+/// Result of resolving a Star Citizen planetary/moon `Zone:` label into a canonical body key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BodyZoneResolution {
+    /// Concrete celestial body (`display`, `key`), e.g. `("Hurston", "hurston")`.
+    Concrete { display: String, key: String },
+    /// Generic/truncated Object Container prefix (e.g. `"OOC"`, `"OOC Stanton"`).
+    Ambiguous,
+    /// Not a valid celestial body label.
+    Invalid,
+}
+
+struct KnownCelestialBody {
+    key: &'static str,
+    display: &'static str,
+    /// Distinctive >= 4-5 char body names and common OCR truncations/misreads.
+    long_names: &'static [&'static str],
+    /// Short body names matched only as exact whole tokens to prevent false substring hits.
+    exact_tokens: &'static [&'static str],
+    /// System + orbital index codes (e.g. `"stanton1"`, `"stanton2b"`, `"pyro6"`).
+    codes: &'static [&'static str],
+    /// When input is a single shorthand token without `"ooc"` (like `"pyr06"`), keep raw display.
+    preserve_single_token_display: bool,
+}
+
+/// Known Star Citizen celestial bodies across Stanton, Pyro, and Nyx.
+/// Moons MUST appear before their parent planets so codes like `stanton1a` / `pyro5a`
+/// match before `stanton1` / `pyro5`.
+const KNOWN_CELESTIAL_BODIES: &[KnownCelestialBody] = &[
+    // Stanton I (Hurston) & moons
+    KnownCelestialBody {
+        key: "ariel",
+        display: "Ariel",
+        long_names: &["ariel"],
+        exact_tokens: &["arie"],
+        codes: &["stanton1a"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "aberdeen",
+        display: "Aberdeen",
+        long_names: &["aberdeen", "aberdee", "aberden"],
+        exact_tokens: &[],
+        codes: &["stanton1b"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "magda",
+        display: "Magda",
+        long_names: &["magda"],
+        exact_tokens: &["magd"],
+        codes: &["stanton1c"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "ita",
+        display: "Ita",
+        long_names: &[],
+        exact_tokens: &["ita"],
+        codes: &["stanton1d"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "hurston",
+        display: "Hurston",
+        long_names: &["hurston", "hursto", "hurstn", "hurstan", "hursion"],
+        exact_tokens: &[],
+        codes: &["stanton1"],
+        preserve_single_token_display: false,
+    },
+    // Stanton II (Crusader) & moons
+    KnownCelestialBody {
+        key: "cellin",
+        display: "Cellin",
+        long_names: &["cellin", "celli", "celin"],
+        exact_tokens: &[],
+        codes: &["stanton2a"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "daymar",
+        display: "Daymar",
+        long_names: &["daymar", "dayma", "daymer"],
+        exact_tokens: &[],
+        codes: &["stanton2b"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "yela",
+        display: "Yela",
+        long_names: &[],
+        exact_tokens: &["yela"],
+        codes: &["stanton2c"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "crusader",
+        display: "Crusader",
+        long_names: &["crusader", "crusade", "crusadr"],
+        exact_tokens: &[],
+        codes: &["stanton2"],
+        preserve_single_token_display: false,
+    },
+    // Stanton III (ArcCorp) & moons
+    KnownCelestialBody {
+        key: "lyria",
+        display: "Lyria",
+        long_names: &["lyria", "lyri"],
+        exact_tokens: &[],
+        codes: &["stanton3a"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "wala",
+        display: "Wala",
+        long_names: &[],
+        exact_tokens: &["wala"],
+        codes: &["stanton3b"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "arccorp",
+        display: "ArcCorp",
+        long_names: &["arccorp", "arccor", "arcorp"],
+        exact_tokens: &[],
+        codes: &["stanton3"],
+        preserve_single_token_display: false,
+    },
+    // Stanton IV (microTech) & moons
+    KnownCelestialBody {
+        key: "calliope",
+        display: "Calliope",
+        long_names: &["calliope", "calliop", "caliope"],
+        exact_tokens: &[],
+        codes: &["stanton4a"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "clio",
+        display: "Clio",
+        long_names: &[],
+        exact_tokens: &["clio"],
+        codes: &["stanton4b"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "euterpe",
+        display: "Euterpe",
+        long_names: &["euterpe", "euterp"],
+        exact_tokens: &[],
+        codes: &["stanton4c"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "microtech",
+        display: "microTech",
+        long_names: &["microtech", "microtec", "mlcrotech", "mlcrotec"],
+        exact_tokens: &[],
+        codes: &["stanton4"],
+        preserve_single_token_display: false,
+    },
+    // Pyro V moons (must precede Pyro V)
+    KnownCelestialBody {
+        key: "pyro5a",
+        display: "Ignis",
+        long_names: &["ignis"],
+        exact_tokens: &[],
+        codes: &["pyro5a"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro5b",
+        display: "Vatra",
+        long_names: &["vatra"],
+        exact_tokens: &[],
+        codes: &["pyro5b"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro5c",
+        display: "Adir",
+        long_names: &[],
+        exact_tokens: &["adir"],
+        codes: &["pyro5c"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro5d",
+        display: "Fairo",
+        long_names: &["fairo"],
+        exact_tokens: &[],
+        codes: &["pyro5d"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro5e",
+        display: "Fuego",
+        long_names: &["fuego"],
+        exact_tokens: &[],
+        codes: &["pyro5e"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro5f",
+        display: "Vuur",
+        long_names: &[],
+        exact_tokens: &["vuur"],
+        codes: &["pyro5f"],
+        preserve_single_token_display: true,
+    },
+    // Pyro planets
+    KnownCelestialBody {
+        key: "pyro1",
+        display: "Pyro I",
+        long_names: &[],
+        exact_tokens: &[],
+        codes: &["pyro1"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro2",
+        display: "Monox",
+        long_names: &["monox"],
+        exact_tokens: &[],
+        codes: &["pyro2"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro3",
+        display: "Bloom",
+        long_names: &["bloom"],
+        exact_tokens: &[],
+        codes: &["pyro3"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro4",
+        display: "Pyro IV",
+        long_names: &["pyroiv"],
+        exact_tokens: &[],
+        codes: &["pyro4"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro5",
+        display: "Pyro V",
+        long_names: &["pyrov"],
+        exact_tokens: &[],
+        codes: &["pyro5"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "pyro6",
+        display: "Terminus",
+        long_names: &["terminus", "terminu"],
+        exact_tokens: &[],
+        codes: &["pyro6"],
+        preserve_single_token_display: true,
+    },
+    // Nyx system
+    KnownCelestialBody {
+        key: "delamar",
+        display: "Delamar",
+        long_names: &["delamar", "delama"],
+        exact_tokens: &[],
+        codes: &["nyxdelamar", "nyx1delamar"],
+        preserve_single_token_display: false,
+    },
+    KnownCelestialBody {
+        key: "nyx1",
+        display: "Nyx I",
+        long_names: &[],
+        exact_tokens: &[],
+        codes: &["nyx1"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "nyx2",
+        display: "Nyx II",
+        long_names: &[],
+        exact_tokens: &[],
+        codes: &["nyx2"],
+        preserve_single_token_display: true,
+    },
+    KnownCelestialBody {
+        key: "nyx3",
+        display: "Nyx III",
+        long_names: &[],
+        exact_tokens: &[],
+        codes: &["nyx3"],
+        preserve_single_token_display: true,
+    },
+];
+
+fn fold_ocr_alnum(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -36,6 +332,182 @@ pub fn normalize_zone_key(raw: &str) -> String {
         }
     }
     out
+}
+
+/// Checks whether `code` appears in `haystack` without being immediately followed by an ASCII
+/// letter when `code` ends with a digit (so `"stanton1"` does not match inside `"stanton1a"`).
+fn contains_body_code(haystack: &str, code: &str) -> bool {
+    let ends_digit = code.as_bytes().last().is_some_and(|b| b.is_ascii_digit());
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(code) {
+        let idx = start + rel;
+        let after = idx + code.len();
+        if !ends_digit {
+            return true;
+        }
+        // For parent planet codes like "stanton1" or "pyro5", reject if followed by a single moon
+        // letter ("stanton1a" -> Ariel, "pyro5b" -> Vatra), while allowing "stanton1hurston".
+        let rest = &haystack[after..];
+        let next_is_moon_suffix = match rest.as_bytes() {
+            [b] if b.is_ascii_lowercase() => true,
+            [b, next, ..] if matches!(b, b'a'..=b'f') && !next.is_ascii_lowercase() => true,
+            _ => false,
+        };
+        if !next_is_moon_suffix {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+/// Resolves a Star Citizen planetary/moon `Zone:` string (including multi-token WinRT OCR output
+/// like `"OOC Stanton 1 Hurston"`, `"OOC_Stanton_1_Hursto"`, `"pyr06"`, or clipped `"OOC"`) into
+/// a stable canonical body key & display label.
+pub fn canonicalize_body_zone(raw: &str) -> BodyZoneResolution {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return BodyZoneResolution::Invalid;
+    }
+
+    let raw_tokens: Vec<&str> = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return BodyZoneResolution::Invalid;
+    }
+
+    let folded_tokens: Vec<String> = raw_tokens.iter().map(|t| fold_ocr_alnum(t)).collect();
+    let joined: String = folded_tokens.concat();
+    if joined.len() < 3 {
+        return BodyZoneResolution::Invalid;
+    }
+
+    if joined == "root"
+        || joined == "zone"
+        || joined == "one"
+        || joined == "pos"
+        || joined == "pas"
+        || joined.starts_with("solarsystem")
+    {
+        return BodyZoneResolution::Invalid;
+    }
+
+    let has_ooc = folded_tokens.iter().any(|t| t == "ooc");
+    let single_non_ooc = raw_tokens.len() == 1 && !has_ooc;
+
+    // 1. Match known celestial body names (distinctive long names + exact short tokens)
+    for body in KNOWN_CELESTIAL_BODIES {
+        let name_hit = body.long_names.iter().any(|&alias| {
+            folded_tokens.iter().any(|tok| tok == alias) || joined.contains(alias)
+        }) || body
+            .exact_tokens
+            .iter()
+            .any(|&exact| folded_tokens.iter().any(|tok| tok == exact));
+
+        if name_hit {
+            let display = if body.preserve_single_token_display && single_non_ooc {
+                raw_tokens[0].to_string()
+            } else {
+                body.display.to_string()
+            };
+            return BodyZoneResolution::Concrete {
+                display,
+                key: body.key.to_string(),
+            };
+        }
+    }
+
+    // 2. Match known system+index codes (e.g. "OOC Stanton 1" -> Hurston, "pyr06" -> pyro6)
+    for body in KNOWN_CELESTIAL_BODIES {
+        if body
+            .codes
+            .iter()
+            .any(|&code| contains_body_code(&joined, code))
+        {
+            let display = if body.preserve_single_token_display && single_non_ooc {
+                raw_tokens[0].to_string()
+            } else {
+                body.display.to_string()
+            };
+            return BodyZoneResolution::Concrete {
+                display,
+                key: body.key.to_string(),
+            };
+        }
+    }
+
+    // 3. Detect ambiguous/truncated generic OOC or system-only prefixes (e.g. "OOC", "OOC Stanton")
+    let meaningful: Vec<(&str, &str)> = raw_tokens
+        .iter()
+        .zip(folded_tokens.iter())
+        .filter(|(_, f)| {
+            !matches!(
+                f.as_str(),
+                "ooc" | "zone" | "z0ne" | "zane" | "2one" | "one" | "stanton" | "stant" | "pyro" | "nyx"
+            )
+        })
+        .map(|(&r, f)| (r, f.as_str()))
+        .collect();
+
+    if meaningful.is_empty() {
+        return BodyZoneResolution::Ambiguous;
+    }
+
+    // 4. Generic future/unknown celestial body (e.g. "OOC_Castra_2_Sherman" -> key "castra2sherman")
+    let generic_tokens: Vec<(&str, &str)> = raw_tokens
+        .iter()
+        .zip(folded_tokens.iter())
+        .filter(|(_, f)| !matches!(f.as_str(), "ooc" | "zone" | "zane" | "2one" | "one"))
+        .map(|(&r, f)| (r, f.as_str()))
+        .collect();
+
+    let key: String = generic_tokens.iter().map(|(_, f)| *f).collect();
+    if key.len() < 3 {
+        return if has_ooc {
+            BodyZoneResolution::Ambiguous
+        } else {
+            BodyZoneResolution::Invalid
+        };
+    }
+
+    let display = if generic_tokens.len() == 1 {
+        generic_tokens[0].0.to_string()
+    } else {
+        generic_tokens
+            .iter()
+            .map(|(r, _)| *r)
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    BodyZoneResolution::Concrete { display, key }
+}
+
+/// Returns a clean human-readable display name for a canonical/raw body zone label
+/// (e.g. `"hurston"` -> `"Hurston"`, `"OOC_Stanton_2b_Daymar"` -> `"Daymar"`).
+pub fn canonical_zone_display(raw: &str) -> String {
+    match canonicalize_body_zone(raw) {
+        BodyZoneResolution::Concrete { display, key } => {
+            if let Some(known) = KNOWN_CELESTIAL_BODIES.iter().find(|b| b.key == key) {
+                known.display.to_string()
+            } else {
+                display
+            }
+        }
+        _ => raw.trim().to_string(),
+    }
+}
+
+/// Normalizes a Star Citizen body zone name for resilient OCR matching (e.g. `"pyr06"` == `"pyro6"`,
+/// `"OOC_Stanton_1_Hurston"` == `"Hursto"` == `"hurston"`).
+/// Returns an empty string for ambiguous/generic prefixes like `"OOC"` so they are never persisted.
+pub fn normalize_zone_key(raw: &str) -> String {
+    match canonicalize_body_zone(raw) {
+        BodyZoneResolution::Concrete { key, .. } => key,
+        BodyZoneResolution::Ambiguous | BodyZoneResolution::Invalid => String::new(),
+    }
 }
 
 /// Returns `true` if two Star Citizen zone labels refer to the same astronomical body.
@@ -72,32 +544,45 @@ pub fn planetary_enu_basis(pos: SpaceCoord) -> Option<([f64; 3], [f64; 3], [f64;
 
 fn is_ship_or_interior_zone(zone_name: &str) -> bool {
     let lower = zone_name.to_ascii_lowercase();
-    if lower.starts_with("rs_")
-        || lower.starts_with("rs")
-            && (lower.contains("int") || lower.contains("refinery") || lower.contains("station"))
-        || lower.starts_with("int_")
-        || lower.starts_with("hangar")
-        || lower.starts_with("hab_")
-        || lower.starts_with("shop_")
-        || lower.starts_with("lobby")
-        || lower.starts_with("elevator")
-        || lower.starts_with("transit")
-        || lower.starts_with("dock")
-        || lower.contains("ruinstation")
+    let trimmed = lower.trim();
+    if trimmed.starts_with("rs_")
+        || (trimmed.starts_with("rs")
+            && (trimmed.contains("int")
+                || trimmed.contains("refinery")
+                || trimmed.contains("station")))
+        || trimmed.starts_with("int_")
+        || trimmed.starts_with("int ")
+        || trimmed.starts_with("hangar")
+        || trimmed.contains("hangar_")
+        || trimmed.contains("hangar ")
+        || trimmed.starts_with("hab_")
+        || trimmed.starts_with("hab ")
+        || trimmed.starts_with("shop_")
+        || trimmed.starts_with("lobby")
+        || trimmed.starts_with("elevator")
+        || trimmed.starts_with("transit")
+        || trimmed.starts_with("dock")
+        || trimmed.contains("ruinstation")
+        || trimmed.contains("spaceport")
     {
         return true;
     }
 
     const SHIP_PREFIXES: &[&str] = &[
-        "misc_", "drak_", "anvl_", "aegs_", "orig_", "rsi_", "crus_", "argo_", "cnou_", "gama_",
-        "espr_", "mrai_", "banu_", "xian_", "vncl_", "tmbl_", "krig_", "grin_", "tngs_", "xnaa_",
-        "aopo_", "gatc_", "krug_",
+        "misc", "drak", "anvl", "aegs", "orig", "rsi", "crus", "argo", "cnou", "gama", "espr",
+        "mrai", "banu", "xian", "vncl", "tmbl", "krig", "grin", "tngs", "xnaa", "aopo", "gatc",
+        "krug",
     ];
-    if SHIP_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+    let first_word = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("");
+    if SHIP_PREFIXES.contains(&first_word) {
         return true;
     }
 
-    // Dynamic vehicle/entity containers carry a long numeric instance ID (>= 6 consecutive digits)
+    // Dynamic vehicle/entity containers carry a long numeric instance ID (>= 6 consecutive digits,
+    // or >= 8 mostly-digit characters in the trailing token when WinRT misreads a digit as 'g'/'B'/'D')
     let mut run = 0usize;
     for ch in zone_name.chars() {
         if ch.is_ascii_digit() {
@@ -109,7 +594,78 @@ fn is_ship_or_interior_zone(zone_name: &str) -> bool {
             run = 0;
         }
     }
+    if let Some(last_tok) = trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .next_back()
+    {
+        if last_tok.len() >= 8 {
+            let digit_count = last_tok.chars().filter(|c| c.is_ascii_digit()).count();
+            if digit_count * 2 >= last_tok.len() {
+                return true;
+            }
+        }
+    }
     false
+}
+
+/// Finds the byte span `(start, end)` of the `"Pos"` keyword (tolerant of WinRT OCR misreads like
+/// `"Pas:"`, `"P0s:"`, `"Pcs:"`) right before coordinate values on a `r_DisplayInfo` line.
+fn find_pos_keyword(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let mut best: Option<(usize, usize, bool)> = None;
+    for i in 0..=bytes.len() - 3 {
+        if !line.is_char_boundary(i) || !line.is_char_boundary(i + 3) {
+            continue;
+        }
+        let b0 = bytes[i].to_ascii_lowercase();
+        let b1 = bytes[i + 1].to_ascii_lowercase();
+        let b2 = bytes[i + 2].to_ascii_lowercase();
+        if b0 != b'p' || b2 != b's' || !matches!(b1, b'o' | b'0' | b'a' | b'c') {
+            continue;
+        }
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphabetic();
+        let next_ok = i + 3 == bytes.len()
+            || matches!(bytes[i + 3], b':' | b';' | b'.' | b' ' | b'\t');
+        if !prev_ok || !next_ok {
+            continue;
+        }
+        let is_exact_pos = matches!(b1, b'o' | b'0');
+        match best {
+            None => best = Some((i, i + 3, is_exact_pos)),
+            Some((_, _, prev_exact)) => {
+                // Prefer exact Pos/P0s over Pas/Pcs, and otherwise prefer the rightmost occurrence
+                // (closest to the 3 coordinates).
+                if is_exact_pos || !prev_exact {
+                    best = Some((i, i + 3, is_exact_pos));
+                }
+            }
+        }
+    }
+    best.map(|(s, e, _)| (s, e))
+}
+
+/// Extracts the full zone label between `"Zone:"` (tolerant of OCR misreads like `"Zane:"`,
+/// `"2one:"`, `"one:"`, or clipped left edge) and `"Pos:"`.
+fn extract_zone_label_prefix(prefix: &str) -> &str {
+    let lower = prefix.to_ascii_lowercase();
+    for pat in ["zone", "z0ne", "zane", "2one"] {
+        if let Some(z_idx) = lower.rfind(pat) {
+            return prefix[z_idx + pat.len()..]
+                .trim_matches(|c: char| matches!(c, ':' | ';' | '.' | ',' | '|' | ' ' | '\t'));
+        }
+    }
+    if let Some(colon_idx) = prefix.rfind(':') {
+        let after = prefix[colon_idx + 1..]
+            .trim_matches(|c: char| matches!(c, ':' | ';' | '.' | ',' | '|' | ' ' | '\t'));
+        if !after.is_empty() {
+            return after;
+        }
+    }
+    prefix.trim_matches(|c: char| matches!(c, ':' | ';' | '.' | ',' | '|' | ' ' | '\t'))
 }
 
 /// 3D coordinates in meters as reported by Star Citizen's `/showlocation` chat command.
@@ -168,7 +724,7 @@ impl SpaceCoord {
                 continue;
             }
             let lower = line.to_ascii_lowercase();
-            let has_pos = lower.contains("pos") || lower.contains("p0s");
+            let has_pos = find_pos_keyword(line).is_some();
             let is_root = (lower.contains("root") || lower.contains("r00t")) && has_pos;
             let is_solar = (lower.contains("solarsystem")
                 || lower.contains("solar")
@@ -220,22 +776,23 @@ impl SpaceCoord {
     }
 
     /// Parses both solar-system `Root Pos` AND the innermost planetary/moon rotating Object Container
-    /// (e.g., `Zone: pyr06 Pos: -357.1km 302.1km -100.0km`) from Star Citizen's `r_DisplayInfo 2/3` OCR.
+    /// (e.g., `Zone: OOC_Stanton_1_Hurston Pos: ...` or `Zone: pyr06 Pos: ...`) from Star Citizen's
+    /// `r_DisplayInfo 2/3` OCR.
     pub fn parse_display_info_telemetry(text: &str) -> DisplayInfoTelemetry {
         let root = Self::parse_display_info(text);
         let display_zone = Self::parse_display_info_zone(text);
         let mut body: Option<(String, String, SpaceCoord)> = None;
+        let mut body_ambiguous: Option<SpaceCoord> = None;
 
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() {
                 continue;
             }
-            let lower = line.to_ascii_lowercase();
-            let has_pos = lower.contains("pos") || lower.contains("p0s");
-            if !has_pos {
+            let Some((pos_idx, _)) = find_pos_keyword(line) else {
                 continue;
-            }
+            };
+            let lower = line.to_ascii_lowercase();
             let is_root = lower.contains("root") || lower.contains("r00t");
             let is_solar = lower.contains("solarsystem")
                 || lower.contains("solar")
@@ -245,36 +802,14 @@ impl SpaceCoord {
                 continue;
             }
 
-            // Extract zone token between "Zone:" and "Pos:"
-            let Some(pos_idx) = lower.find("pos").or_else(|| lower.find("p0s")) else {
-                continue;
-            };
+            // Extract the full zone label between "Zone:" and "Pos:" so multi-token WinRT OCR
+            // strings like "OOC Stanton 1 Hurston" are kept intact instead of truncated to "OOC".
             let prefix = &line[..pos_idx];
-            let zone_raw = if let Some(z_idx) = prefix.to_ascii_lowercase().find("zone") {
-                prefix[z_idx + 4..]
-                    .trim_matches(|c: char| c == ':' || c == ';' || c == '.' || c.is_whitespace())
-            } else {
-                // Handle slightly clipped "one: pyr06" / "e: pyr06" OCR prefix
-                prefix
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or("")
-                    .trim_matches(|c: char| c == ':' || c == ';' || c == '.')
-            };
-
-            let zone_tok = zone_raw
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(|c: char| c == ':' || c == ';' || c == ',' || c == '.');
-            if zone_tok.len() < 3 {
+            let zone_raw = extract_zone_label_prefix(prefix);
+            if zone_raw.len() < 3 {
                 continue;
             }
-            let z_low = zone_tok.to_ascii_lowercase();
-            if z_low == "root" || z_low == "r00t" || z_low == "zone" || z_low == "one" {
-                continue;
-            }
-            if is_ship_or_interior_zone(zone_raw) || is_ship_or_interior_zone(zone_tok) {
+            if is_ship_or_interior_zone(zone_raw) {
                 continue;
             }
 
@@ -284,9 +819,18 @@ impl SpaceCoord {
                 // Planetary/moon surface & orbital coordinates are always >= 10 km from body center
                 // and < 5,000,000 km (rejecting ship/room interiors in meters & Root Pos in tens of Gm).
                 if (10_000.0..=5_000_000_000.0).contains(&dist_from_origin_m) {
-                    let norm_key = normalize_zone_key(zone_tok);
-                    if norm_key.len() >= 3 && body.is_none() {
-                        body = Some((zone_tok.to_string(), norm_key, coord));
+                    match canonicalize_body_zone(zone_raw) {
+                        BodyZoneResolution::Concrete { display, key } => {
+                            if body.is_none() {
+                                body = Some((display, key, coord));
+                            }
+                        }
+                        BodyZoneResolution::Ambiguous => {
+                            if body_ambiguous.is_none() {
+                                body_ambiguous = Some(coord);
+                            }
+                        }
+                        BodyZoneResolution::Invalid => {}
                     }
                 }
             }
@@ -296,41 +840,79 @@ impl SpaceCoord {
         DisplayInfoTelemetry {
             root,
             body,
+            body_ambiguous,
             display_zone,
         }
     }
 
-    /// Extracts the most specific Star Citizen `Zone: <name>` label from `r_DisplayInfo` OCR text
-    /// (preferring local containers like `rs_refinery_pyro`, falling back to `solarsystem_...`).
+    /// Extracts the most specific Star Citizen planetary/station `Zone: <name>` label from
+    /// `r_DisplayInfo` OCR text (preferring planets/moons like `Hurston`, then non-interior/station
+    /// zones like `rs_refinery_pyro`, falling back to `solarsystem_...`).
     pub fn parse_display_info_zone(text: &str) -> Option<String> {
+        let mut planet_zone: Option<String> = None;
         let mut local_zone: Option<String> = None;
+        let mut station_zone: Option<String> = None;
         let mut solar_zone: Option<String> = None;
         for raw_line in text.lines() {
             let line = raw_line.trim();
-            let lower = line.to_ascii_lowercase();
-            let Some(z_idx) = lower.find("zone") else {
-                continue;
-            };
-            let after = line[z_idx + 4..]
-                .trim_start_matches(|c: char| c == ':' || c == ';' || c.is_whitespace());
-            let Some(tok) = after.split_whitespace().next() else {
-                continue;
-            };
-            let clean = tok.trim_matches(|c: char| c == ',' || c == ';' || c == ':');
-            if clean.len() < 3 {
+            if line.is_empty() {
                 continue;
             }
-            let cl = clean.to_ascii_lowercase();
-            if cl == "root" || cl == "r00t" || cl == "pos" || cl == "pos:" {
+            let prefix = match find_pos_keyword(line) {
+                Some((pos_idx, _)) => &line[..pos_idx],
+                None => line,
+            };
+            let lower_p = prefix.to_ascii_lowercase();
+            if !lower_p.contains("zone")
+                && !lower_p.contains("z0ne")
+                && !lower_p.contains("zane")
+                && !lower_p.contains("2one")
+            {
+                continue;
+            }
+            let zone_raw = extract_zone_label_prefix(prefix);
+            if zone_raw.len() < 3 {
+                continue;
+            }
+            let cl = zone_raw.to_ascii_lowercase();
+            if cl == "root" || cl == "r00t" || cl == "pos" || cl == "pas" {
                 continue;
             }
             if cl.starts_with("solarsystem") || cl.starts_with("solar") {
-                solar_zone = Some(clean.to_string());
-            } else if local_zone.is_none() {
-                local_zone = Some(clean.to_string());
+                if let Some(tok) = zone_raw.split_whitespace().next() {
+                    solar_zone = Some(tok.to_string());
+                }
+                continue;
+            }
+            if is_ship_or_interior_zone(zone_raw) {
+                // Keep static station/refinery labels (e.g. rs_refinery_pyro) as a fallback below
+                // planets, while skipping dynamic ships/hangars with numeric instance IDs.
+                let is_static_station = cl.starts_with("rs_") || cl.contains("refinery");
+                if is_static_station && station_zone.is_none() {
+                    if let Some(tok) = zone_raw.split_whitespace().next() {
+                        station_zone = Some(tok.to_string());
+                    }
+                }
+                continue;
+            }
+            match canonicalize_body_zone(zone_raw) {
+                BodyZoneResolution::Concrete { display, .. } => {
+                    if planet_zone.is_none() {
+                        planet_zone = Some(display);
+                    }
+                }
+                BodyZoneResolution::Ambiguous | BodyZoneResolution::Invalid => {
+                    if local_zone.is_none() && !cl.starts_with("ooc") {
+                        if let Some(tok) = zone_raw.split_whitespace().next() {
+                            if tok.len() >= 3 {
+                                local_zone = Some(tok.to_string());
+                            }
+                        }
+                    }
+                }
             }
         }
-        local_zone.or(solar_zone)
+        planet_zone.or(local_zone).or(station_zone).or(solar_zone)
     }
 
     fn parse_three_km_anywhere(line: &str) -> Option<Self> {
@@ -363,9 +945,8 @@ impl SpaceCoord {
     }
 
     fn parse_display_info_pos_line(line: &str) -> Option<Self> {
-        let lower = line.to_ascii_lowercase();
-        let pos_idx = lower.find("pos").or_else(|| lower.find("p0s"))?;
-        let after = &line[pos_idx + 3..];
+        let (_, pos_end) = find_pos_keyword(line)?;
+        let after = &line[pos_end..];
         let after = after
             .trim_start_matches(|c: char| c == ':' || c == ';' || c == '.' || c.is_whitespace());
 
@@ -375,16 +956,21 @@ impl SpaceCoord {
         for (i, &c) in chars.iter().enumerate() {
             let prev_digit = i > 0 && chars[i - 1].is_ascii_digit();
             let next_digit = i + 1 < chars.len() && chars[i + 1].is_ascii_digit();
+            let prev_sign_or_dot = i > 0 && matches!(chars[i - 1], '-' | '.');
+            let next_dot = i + 1 < chars.len() && chars[i + 1] == '.';
             match c {
                 '−' | '–' | '—' => norm.push('-'),
                 ',' if prev_digit && next_digit => norm.push('.'),
-                'O' | 'o' if prev_digit || next_digit => norm.push('0'),
+                'O' | 'o' if prev_digit || next_digit || prev_sign_or_dot || next_dot => {
+                    norm.push('0')
+                }
                 'l' | 'I' | '|' if prev_digit || next_digit => norm.push('1'),
                 _ => norm.push(c),
             }
         }
 
-        // Collapse spaces immediately after a leading minus sign (e.g. "- 16111.5km")
+        // Collapse spaces immediately after a leading minus sign (e.g. "- 16111.5km") or decimal
+        // point (e.g. "-0. 99m" / "566. 3444km").
         let mut tokens: Vec<String> = Vec::new();
         let mut pending_minus = false;
         for raw_tok in norm.split_whitespace() {
@@ -398,49 +984,93 @@ impl SpaceCoord {
             } else {
                 raw_tok.to_string()
             };
+            if let Some(prev) = tokens.last_mut() {
+                if prev.ends_with('.')
+                    && tok.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+                {
+                    prev.push_str(&tok);
+                    continue;
+                }
+            }
             tokens.push(tok);
         }
 
-        let mut vals_m: Vec<f64> = Vec::with_capacity(3);
+        let mut vals_m: Vec<(f64, f64)> = Vec::with_capacity(3);
         let mut idx = 0usize;
         while idx < tokens.len() && vals_m.len() < 3 {
             let t = tokens[idx].trim_matches(|c: char| c == ',' || c == ';');
             // Check if unit is attached or in the next token
-            if let Some(m) = Self::parse_distance_token(t) {
-                vals_m.push(m);
+            if let Some((m, scale)) = Self::parse_distance_token_with_scale(t) {
+                vals_m.push((m, scale));
                 idx += 1;
             } else if idx + 1 < tokens.len() {
                 let combined = format!("{}{}", t, tokens[idx + 1]);
-                if let Some(m) = Self::parse_distance_token(&combined) {
-                    vals_m.push(m);
+                if let Some((m, scale)) = Self::parse_distance_token_with_scale(&combined) {
+                    vals_m.push((m, scale));
                     idx += 2;
                     continue;
                 }
+                // Right-edge-clipped 3rd coordinate: if X & Y both parsed with explicit units,
+                // allow a clean decimal Z value whose trailing "km"/"m" was clipped by the screen edge.
+                if vals_m.len() == 2 && t.contains('.') {
+                    if let Ok(v) = t.parse::<f64>() {
+                        if v.is_finite() {
+                            let inferred_scale = vals_m[1].1;
+                            vals_m.push((v * inferred_scale, inferred_scale));
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                }
                 idx += 1;
             } else {
+                if vals_m.len() == 2 && t.contains('.') {
+                    if let Ok(v) = t.parse::<f64>() {
+                        if v.is_finite() {
+                            let inferred_scale = vals_m[1].1;
+                            vals_m.push((v * inferred_scale, inferred_scale));
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                }
                 idx += 1;
             }
         }
 
         if vals_m.len() == 3 {
-            Some(Self::new(vals_m[0], vals_m[1], vals_m[2]))
+            Some(Self::new(vals_m[0].0, vals_m[1].0, vals_m[2].0))
         } else {
             None
         }
     }
 
     fn parse_distance_token(tok: &str) -> Option<f64> {
+        Self::parse_distance_token_with_scale(tok).map(|(m, _)| m)
+    }
+
+    fn parse_distance_token_with_scale(tok: &str) -> Option<(f64, f64)> {
         let lower = tok.to_ascii_lowercase();
         let (num_str, scale) = if let Some(s) = lower
             .strip_suffix("km")
             .or_else(|| lower.strip_suffix("kn"))
             .or_else(|| lower.strip_suffix("krn"))
+            .or_else(|| lower.strip_suffix("kin"))
+            .or_else(|| lower.strip_suffix("hm"))
         {
             (s, 1_000.0)
         } else if let Some(s) = tok.strip_suffix("Mm") {
             (s, 1_000_000.0)
+        } else if let Some(s) = lower.strip_suffix("rn") {
+            (s, 1.0)
         } else if let Some(s) = lower.strip_suffix('m') {
             (s, 1.0)
+        } else if let Some(s) = lower.strip_suffix('k') {
+            // Clipped "km" -> "k" at right edge of screen (require decimal point to avoid noise)
+            if !s.contains('.') {
+                return None;
+            }
+            (s, 1_000.0)
         } else {
             return None;
         };
@@ -448,7 +1078,7 @@ impl SpaceCoord {
         if !v.is_finite() {
             return None;
         }
-        Some(v * scale)
+        Some((v * scale, scale))
     }
 
     fn parse_line(line: &str) -> Option<Self> {
@@ -1518,11 +2148,13 @@ impl DisplayInfoStabilizer {
 }
 
 /// Filters noisy single-frame OCR glitches on planetary/moon local body coordinates
-/// (`Zone: pyr06 Pos: ...`) while accepting smooth sub-quantum movement and zone transitions.
+/// (`Zone: OOC_Stanton_1_Hurston Pos: ...`, `Zone: pyr06 Pos: ...`) while accepting smooth
+/// sub-quantum movement, OCR zone-label variations, and zone transitions.
 #[derive(Debug, Default)]
 pub struct LocalBodyStabilizer {
     last_accepted: Option<(String, String, SpaceCoord, DateTime<Utc>)>,
     pending: Option<(String, String, SpaceCoord, DateTime<Utc>)>,
+    pending_ambiguous: Option<(SpaceCoord, DateTime<Utc>)>,
     last_drop: Option<(String, SpaceCoord, DateTime<Utc>)>,
 }
 
@@ -1532,7 +2164,25 @@ impl LocalBodyStabilizer {
     pub fn reset(&mut self) {
         self.last_accepted = None;
         self.pending = None;
+        self.pending_ambiguous = None;
         self.last_drop = None;
+    }
+
+    /// Returns `true` if a 1st planetary body reading is awaiting a 2nd confirming frame.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some() || self.pending_ambiguous.is_some()
+    }
+
+    /// Returns a fresh (`<= 5s`) pending concrete body reading for immediate use if the user
+    /// saves a POI right before the 2nd confirming OCR frame arrives.
+    pub fn recent_pending(&self, now: DateTime<Utc>) -> Option<(String, String, SpaceCoord)> {
+        let (disp, key, coord, ts) = self.pending.as_ref()?;
+        let age_s = (now - *ts).num_milliseconds() as f64 / 1000.0;
+        if (0.0..=5.0).contains(&age_s) && !key.is_empty() {
+            Some((disp.clone(), key.clone(), *coord))
+        } else {
+            None
+        }
     }
 
     pub fn should_auto_drop(
@@ -1564,7 +2214,7 @@ impl LocalBodyStabilizer {
         }
     }
 
-    /// Validates a planetary/moon body OCR reading `(display_name, norm_key, coord)`.
+    /// Validates a concrete planetary/moon body OCR reading `(display_name, norm_key, coord)`.
     pub fn ingest(
         &mut self,
         display_name: String,
@@ -1572,16 +2222,22 @@ impl LocalBodyStabilizer {
         coord: SpaceCoord,
         now: DateTime<Utc>,
     ) -> Option<(String, String, SpaceCoord)> {
+        let canon_key = normalize_zone_key(&norm_key);
+        if canon_key.is_empty() {
+            return self.ingest_ambiguous(coord, now);
+        }
+
         if let Some((_, prev_key, prev_coord, prev_ts)) = &self.last_accepted {
             let dt_s = ((now - *prev_ts).num_milliseconds().max(100) as f64) / 1000.0;
-            if *prev_key == norm_key && dt_s <= 60.0 {
+            if zones_match(prev_key, &canon_key) && dt_s <= 60.0 {
                 // Sub-quantum flight around/on a planet is <= ~1,500 m/s; reject single-digit
                 // OCR teleports (e.g. 2-3 km jumps in 0.2 s) so heading never gets poisoned.
                 let max_plausible_m = (dt_s * 1_600.0).clamp(350.0, 12_000.0);
                 if coord.distance_m(prev_coord) <= max_plausible_m {
-                    let out = (display_name, norm_key, coord);
+                    let out = (display_name, canon_key, coord);
                     self.last_accepted = Some((out.0.clone(), out.1.clone(), out.2, now));
                     self.pending = None;
+                    self.pending_ambiguous = None;
                     return Some(out);
                 }
             }
@@ -1591,18 +2247,68 @@ impl LocalBodyStabilizer {
         if let Some((_, pend_key, pend_coord, pend_ts)) = &self.pending {
             let dt_s = ((now - *pend_ts).num_milliseconds().max(100) as f64) / 1000.0;
             let max_plausible_m = (dt_s * 1_600.0).clamp(350.0, 12_000.0);
-            if *pend_key == norm_key
+            if zones_match(pend_key, &canon_key)
                 && dt_s <= 20.0
                 && coord.distance_m(pend_coord) <= max_plausible_m
             {
-                let out = (display_name, norm_key, coord);
+                let out = (display_name, canon_key, coord);
                 self.last_accepted = Some((out.0.clone(), out.1.clone(), out.2, now));
                 self.pending = None;
+                self.pending_ambiguous = None;
                 return Some(out);
             }
         }
 
-        self.pending = Some((display_name, norm_key, coord, now));
+        // If a prior frame saw an ambiguous "OOC" prefix at the exact same planetary local
+        // coordinates, this concrete planet reading confirms the lock immediately!
+        if let Some((amb_coord, amb_ts)) = self.pending_ambiguous {
+            let dt_s = ((now - amb_ts).num_milliseconds().max(100) as f64) / 1000.0;
+            let max_plausible_m = (dt_s * 1_600.0).clamp(350.0, 12_000.0);
+            if dt_s <= 20.0 && coord.distance_m(&amb_coord) <= max_plausible_m {
+                let out = (display_name, canon_key, coord);
+                self.last_accepted = Some((out.0.clone(), out.1.clone(), out.2, now));
+                self.pending = None;
+                self.pending_ambiguous = None;
+                return Some(out);
+            }
+        }
+
+        self.pending = Some((display_name, canon_key, coord, now));
+        None
+    }
+
+    /// Processes a planetary-scale local coordinate whose zone label was truncated by OCR to a
+    /// generic prefix (e.g. `"OOC"`). Preserves continuity of an already-locked planet or confirms
+    /// a pending concrete planet at the same 3D local coordinates — never locks `"ooc"` on its own.
+    pub fn ingest_ambiguous(
+        &mut self,
+        coord: SpaceCoord,
+        now: DateTime<Utc>,
+    ) -> Option<(String, String, SpaceCoord)> {
+        if let Some((prev_disp, prev_key, prev_coord, prev_ts)) = self.last_accepted.clone() {
+            let dt_s = ((now - prev_ts).num_milliseconds().max(100) as f64) / 1000.0;
+            let max_plausible_m = (dt_s * 1_600.0).clamp(350.0, 12_000.0);
+            if dt_s <= 60.0 && coord.distance_m(&prev_coord) <= max_plausible_m {
+                let out = (prev_disp, prev_key, coord);
+                self.last_accepted = Some((out.0.clone(), out.1.clone(), out.2, now));
+                self.pending_ambiguous = None;
+                return Some(out);
+            }
+        }
+
+        if let Some((pend_disp, pend_key, pend_coord, pend_ts)) = self.pending.clone() {
+            let dt_s = ((now - pend_ts).num_milliseconds().max(100) as f64) / 1000.0;
+            let max_plausible_m = (dt_s * 1_600.0).clamp(350.0, 12_000.0);
+            if dt_s <= 20.0 && coord.distance_m(&pend_coord) <= max_plausible_m {
+                let out = (pend_disp, pend_key, coord);
+                self.last_accepted = Some((out.0.clone(), out.1.clone(), out.2, now));
+                self.pending = None;
+                self.pending_ambiguous = None;
+                return Some(out);
+            }
+        }
+
+        self.pending_ambiguous = Some((coord, now));
         None
     }
 }

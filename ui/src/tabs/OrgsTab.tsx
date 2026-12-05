@@ -109,13 +109,13 @@ export const OrgsTab: React.FC<OrgsTabProps> = ({ snapshot, isDark, onRefresh })
       </div>
 
       {/* Subheader count */}
-      <div className="px-0.5 text-[11px] text-[var(--text-muted)]">
-        Showing <strong className="text-[var(--text-secondary)]">{filtered.length}</strong> of{" "}
-        <strong className="text-[var(--text-secondary)]">
+      <div className="px-0.5 text-xs text-[var(--text-secondary)]">
+        Showing <strong className="text-[var(--text-primary)]">{filtered.length}</strong> of{" "}
+        <strong className="text-[var(--text-primary)]">
           {snapshot.orgs_enriched.length}
         </strong>{" "}
         listed organizations — Tier 2 priority, renders{" "}
-        <code className="font-mono-tabular text-[var(--text-secondary)]">[ ]</code> square brackets
+        <code className="font-mono-tabular text-[var(--text-primary)]">[ ]</code> square brackets
       </div>
 
       {/* Org Rows */}
@@ -145,30 +145,30 @@ export const OrgsTab: React.FC<OrgsTabProps> = ({ snapshot, isDark, onRefresh })
             return (
               <div
                 key={org.sid}
-                className="flex items-center justify-between gap-3 px-3.5 py-2 hover:bg-[var(--bg-hover)]/50 transition-colors"
+                className="flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-[var(--bg-hover)]/50 transition-colors"
               >
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <span className="font-mono-tabular text-[11px] text-[var(--text-muted)] w-6 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="font-mono-tabular text-xs text-[var(--text-muted)] w-7 shrink-0">
                     #{org.priority}
                   </span>
                   <span
-                    className="h-2 w-2 rounded-full shrink-0"
+                    className="h-2.5 w-2.5 rounded-full shrink-0"
                     style={{ backgroundColor: hex }}
                   />
                   <span
-                    className="font-mono-tabular text-xs font-semibold shrink-0"
+                    className="text-sm font-semibold tracking-tight shrink-0"
                     style={{ color: hex }}
                   >
                     [{org.sid}]
                   </span>
                   {metaParts.length > 0 && (
-                    <span className="text-[11px] text-[var(--text-muted)] truncate">
+                    <span className="text-xs text-[var(--text-secondary)] truncate">
                       {metaParts.join(" • ")}
                     </span>
                   )}
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-2 shrink-0">
                   <ColorPicker
                     value={org.color}
                     size="xs"
@@ -183,6 +183,7 @@ export const OrgsTab: React.FC<OrgsTabProps> = ({ snapshot, isDark, onRefresh })
                   <Button
                     variant="ghost"
                     size="xs"
+                    className="text-[var(--text-primary)]"
                     title="Open RSI Organization Page"
                     onClick={() =>
                       api.openExternalUrl(
@@ -191,19 +192,19 @@ export const OrgsTab: React.FC<OrgsTabProps> = ({ snapshot, isDark, onRefresh })
                     }
                   >
                     RSI
-                    <ExternalLink className="h-3 w-3" />
+                    <ExternalLink className="h-3.5 w-3.5" />
                   </Button>
                   <Button
                     variant="ghost"
                     size="xs"
                     title="Remove organization"
-                    className="hover:text-red-500"
+                    className="text-[var(--text-secondary)] hover:text-red-400"
                     onClick={async () => {
                       await api.removeOrg(org.sid);
                       onRefresh();
                     }}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
+                    <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>
               </div>

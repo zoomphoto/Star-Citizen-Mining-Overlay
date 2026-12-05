@@ -1234,4 +1234,198 @@ mod tests {
                 .all(|px| px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3]));
         }
     }
+
+    #[test]
+    fn planetary_ooc_zone_locking_stays_static_across_rotation() {
+        use crate::breadcrumbs::{
+            canonicalize_body_zone, normalize_zone_key, zones_match, BodyZoneResolution,
+            LocalBodyStabilizer, SpaceCoord,
+        };
+        use crate::waypoints::{HeadingTracker, LivePositionFix, WaypointGuidance, WaypointStore};
+
+        let t0 = Utc::now();
+
+        // 1. Canonicalization of Star Citizen Stanton / Pyro / Nyx / future OOC planet containers
+        assert_eq!(
+            canonicalize_body_zone("OOC_Stanton_1_Hurston"),
+            BodyZoneResolution::Concrete {
+                display: "Hurston".to_string(),
+                key: "hurston".to_string(),
+            }
+        );
+        assert_eq!(normalize_zone_key("OOC Stanton 1 Hurston"), "hurston");
+        assert_eq!(normalize_zone_key("OOC Stanton 1 Hursto"), "hurston");
+        assert_eq!(normalize_zone_key("OOC Stant0n 1"), "hurston");
+        assert_eq!(normalize_zone_key("Hursto"), "hurston");
+        assert!(zones_match("OOC_Stanton_1_Hurston", "hursto"));
+        assert!(zones_match("OOC Stanton 1 Hurston", "Hurston"));
+
+        // Moons must resolve distinctly from their parent planets
+        assert_eq!(normalize_zone_key("OOC_Stanton_1a_Ariel"), "ariel");
+        assert_eq!(normalize_zone_key("OOC Stanton 1a"), "ariel");
+        assert_eq!(normalize_zone_key("OOC_Stanton_1b_Aberdeen"), "aberdeen");
+        assert_eq!(normalize_zone_key("OOC_Stanton_2_Crusader"), "crusader");
+        assert_eq!(normalize_zone_key("OOC_Stanton_2b_Daymar"), "daymar");
+        assert_eq!(normalize_zone_key("OOC_Stanton_3_ArcCorp"), "arccorp");
+        assert_eq!(normalize_zone_key("OOC_Stanton_4_microTech"), "microtech");
+        assert_eq!(normalize_zone_key("OOC_Pyro_3_Bloom"), "pyro3");
+        assert_eq!(normalize_zone_key("OOC_Pyro_5a_Ignis"), "pyro5a");
+        assert_eq!(normalize_zone_key("OOC_Pyro_6_Terminus"), "pyro6");
+        assert!(zones_match("pyr06", "Terminus"));
+        assert_eq!(normalize_zone_key("OOC_Nyx_Delamar"), "delamar");
+        assert_eq!(normalize_zone_key("OOC_Castra_2_Sherman"), "castra2sherman");
+
+        // Generic/truncated "OOC" must be treated as Ambiguous and NEVER persisted as a planet key
+        assert_eq!(canonicalize_body_zone("OOC"), BodyZoneResolution::Ambiguous);
+        assert_eq!(
+            canonicalize_body_zone("OOC Stanton"),
+            BodyZoneResolution::Ambiguous
+        );
+        assert_eq!(normalize_zone_key("OOC"), "");
+        assert!(!zones_match("OOC", "OOC"));
+
+        // 2. Real-world Lorville Hangar on Hurston WinRT OCR samples (spaces, Pas:, clipped km, ship/hangar)
+        let hurston_ocr_1 = "\
+            CamDir: 30 53 -103 FOV: 71 Focal: 0.10 FStap: 64.0\n\
+            Zone: ARGO MOLE 967865850318 Pas: -1.00m 20.14m 0.79m\n\
+            zone: Hangar XLTop_Larvi11e g27303B7D656 Pos: 27.01m 50.63m -113.79\n\
+            zone: OOC Stanton 1 Hurston Pos: -327.7241km -757.3825km 566.3444km\n\
+            Zone: solarsystem_4254651523815 Pos: 12849632.2189km -25.5072km 566.3444km\n\
+            Zone: Root Pos: 12849632.2189km -25.5072km 566.3444km";
+        let t1 = SpaceCoord::parse_display_info_telemetry(hurston_ocr_1);
+        assert!(t1.root.is_some());
+        let (d1, k1, c1) = t1.body.expect("expected Hurston body lock");
+        assert_eq!(d1, "Hurston");
+        assert_eq!(k1, "hurston");
+        assert!((c1.x - (-327_724.1)).abs() < 0.2);
+        assert!((c1.y - (-757_382.5)).abs() < 0.2);
+        assert!((c1.z - 566_344.4).abs() < 0.2);
+        assert_eq!(t1.display_zone.as_deref(), Some("Hurston"));
+
+        // Noisy OCR variant: "Pas:" instead of "Pos:", "Hursto" truncated, trailing "km" clipped on Z
+        let hurston_ocr_noisy = "\
+            7Zone: OOC Stanton 1 Hursto Pas: -327.7241km -757.3825km 566.3444\n\
+            Zone: Root Pas: 12849637.6743km -97.9516km 566.3444";
+        let t2 = SpaceCoord::parse_display_info_telemetry(hurston_ocr_noisy);
+        assert!(t2.root.is_some());
+        let (d2, k2, c2) = t2.body.expect("expected Hurston from noisy Pas/Hursto/clipped-km OCR");
+        assert_eq!(d2, "Hurston");
+        assert_eq!(k2, "hurston");
+        assert!(c1.distance_m(&c2) < 0.5);
+
+        // Truncated "OOC" only line must populate body_ambiguous (not body!)
+        let hurston_ocr_ooc_only = "\
+            zone: OOC Pos: -327.7241km -757.3825km 566.3444km\n\
+            Zone: Root Pos: 12849649.5973km -170.2410km 566.3444km";
+        let t3 = SpaceCoord::parse_display_info_telemetry(hurston_ocr_ooc_only);
+        assert!(t3.body.is_none());
+        let amb_c = t3.body_ambiguous.expect("expected ambiguous planetary coord");
+        assert!(amb_c.distance_m(&c1) < 0.5);
+
+        // 3. LocalBodyStabilizer locks cleanly across OOC -> Hursto -> OOC without dropping or spamming!
+        let mut stab = LocalBodyStabilizer::default();
+        // Standalone ambiguous OOC must NOT lock on its own
+        assert!(stab.ingest_ambiguous(amb_c, t0).is_none());
+        // Next frame has concrete Hurston at the same local coords -> locks immediately!
+        let locked = stab
+            .ingest(d2.clone(), k2.clone(), c2, t0 + Duration::milliseconds(300))
+            .expect("concrete Hurston after matching ambiguous OOC should lock immediately");
+        assert_eq!(locked.0, "Hurston");
+        assert_eq!(locked.1, "hurston");
+        // Subsequent ambiguous OOC frame preserves Hurston lock smoothly!
+        let cont = stab
+            .ingest_ambiguous(amb_c, t0 + Duration::milliseconds(600))
+            .expect("ambiguous OOC at same coords should preserve Hurston lock");
+        assert_eq!(cont.0, "Hurston");
+        assert_eq!(cont.1, "hurston");
+        // Standing still does NOT spam auto-breadcrumbs
+        assert!(stab.should_auto_drop(&locked.1, locked.2, 10, t0 + Duration::seconds(1)));
+        assert!(!stab.should_auto_drop(&cont.1, cont.2, 10, t0 + Duration::seconds(2)));
+
+        // 4. Pin saved on Hurston stays at 0 m even after Hurston rotates 180 deg on a later date!
+        let mut store = WaypointStore::default();
+        let hurston_pin = store.add_point_with_local(
+            t1.root.unwrap().0,
+            Some((locked.1.clone(), locked.2)),
+            Some("Lorville Hangar".to_string()),
+            Some("Hurston".to_string()),
+            None,
+            Some(OverlayColor::Cyan),
+            t0,
+        );
+        assert_eq!(hurston_pin.local_zone.as_deref(), Some("hurston"));
+
+        // Simulate a later date: Hurston rotated 180 deg (~1,650 km shift in Root coordinates!)
+        let later_date_root = SpaceCoord::new(12_851_282_000.0, 170_241.0, 566_344.4);
+        let later_fix_on_hurston = LivePositionFix {
+            root: Some(later_date_root),
+            body: Some(("Hurston".to_string(), "hurston".to_string(), locked.2)),
+            display_zone: Some("Hurston".to_string()),
+        };
+        let empty_hdg = HeadingTracker::default();
+        let g_static = WaypointGuidance::build_overlay_info_dual(
+            &hurston_pin,
+            &later_fix_on_hurston,
+            &empty_hdg,
+            &empty_hdg,
+            true,
+            10_000.0,
+        );
+        assert!(g_static.arrived, "Hurston pin must stay arrived (0 m) across planetary rotation");
+        assert!(g_static.distance_m < 1.0);
+        assert_eq!(g_static.zone_lock.as_deref(), Some("Hurston"));
+
+        // Viewing the Hurston pin while on microTech (outside Hurston's OC) points to Hurston
+        // and labels "ON HURSTON" so the pilot knows which planet to return to!
+        let fix_on_mt = LivePositionFix {
+            root: Some(SpaceCoord::new(22_462_000_000.0, 37_185_000_000.0, 0.0)),
+            body: Some((
+                "microTech".to_string(),
+                "microtech".to_string(),
+                SpaceCoord::new(500_000.0, 500_000.0, 700_000.0),
+            )),
+            display_zone: Some("microTech".to_string()),
+        };
+        let g_remote = WaypointGuidance::build_overlay_info_dual(
+            &hurston_pin,
+            &fix_on_mt,
+            &empty_hdg,
+            &empty_hdg,
+            true,
+            10_000.0,
+        );
+        assert!(g_remote.zone_lock.is_none());
+        assert!(
+            g_remote.subline.contains("ON HURSTON"),
+            "expected remote Hurston pin subline to contain 'ON HURSTON', got: {}",
+            g_remote.subline
+        );
+
+        // 5. Legacy imported waypoint with "hursto" or "OOC_Stanton_1_Hurston" auto-upgrades to "hurston"
+        let legacy_json = serde_json::json!({
+            "id": "poi-legacy-hursto",
+            "name": "Old Hurston Spot",
+            "coord": { "x": 12849632218.9, "y": -25507.2, "z": 566344.4 },
+            "zone": "OOC_Stanton_1_Hurston",
+            "local_zone": "hursto",
+            "local_coord": { "x": -327724.1, "y": -757382.5, "z": 566344.4 },
+            "color": "Cyan",
+            "priority": "Normal",
+            "team_shared": false,
+            "created_at": "2026-12-05T16:00:00Z"
+        })
+        .to_string();
+        assert_eq!(store.import_json(&legacy_json).unwrap(), 1);
+        let upgraded = store
+            .waypoints
+            .iter()
+            .find(|w| w.id == "poi-legacy-hursto")
+            .unwrap();
+        assert_eq!(upgraded.local_zone.as_deref(), Some("hurston"));
+        let (dist_m, locked_flag) = later_fix_on_hurston
+            .distance_to_waypoint_m(upgraded)
+            .unwrap();
+        assert!(locked_flag);
+        assert!(dist_m < 1.0);
+    }
 }
