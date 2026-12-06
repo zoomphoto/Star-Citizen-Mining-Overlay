@@ -502,11 +502,16 @@ Run this once to install them automatically:
     $stageDir = Join-Path $releaseRoot "stage"
     $assetsDir = Join-Path $releaseRoot "assets"
 
+    $targetsList = New-Object System.Collections.Generic.List[string]
+    if ($BuildWindows) { $targetsList.Add("Windows x86_64") }
+    if ($BuildLinux) { $targetsList.Add("Linux x86_64 (WSL2: $WslDistro)") }
+    $targetsDisplay = $targetsList -join ", "
+
     Write-Host "`nLocal Release Plan (0 GitHub Actions minutes):" -ForegroundColor Green
     Write-Host "  Repository      : $ownerRepo"
     Write-Host "  Current version : $currentVersion"
     Write-Host "  Target version  : $SemVer (tag: $Tag, $(if ($IsPrerelease) { 'pre-release' } else { 'stable' }))"
-    Write-Host "  Targets         : $(@($(if ($BuildWindows) { 'Windows x86_64' }), $(if ($BuildLinux) { "Linux x86_64 (WSL2: $WslDistro)" })) | Where-Object { $_ }) -join ', '"
+    Write-Host "  Targets         : $targetsDisplay"
     Write-Host "  Firebase env    : $(if ($hasFirebase) { 'firebase.local.env found (will be embedded in builds)' } else { 'not found (building without embedded defaults)' })"
     Write-Host "  Upload to GH    : $(if ($NoUpload) { 'No (-NoUpload)' } elseif ($ghAuth) { "Yes (via $($ghAuth.Source))" } else { 'NOT CONFIGURED (set github.local.env or gh auth login)' })"
     Write-Host "  Output folder   : dist\release-$Tag\assets\"
