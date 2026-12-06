@@ -1,9 +1,10 @@
 # Default text normalization
 * text=auto
 
-# Ensure Linux scripts and desktop entries always have LF line endings
+# Ensure Linux scripts, desktop entries, and Tauri-generated schemas always have LF line endings
 *.sh text eol=lf
 *.desktop text eol=lf
+crates/iris-app/gen/schemas/*.json text eol=lf
 
 # Binary assets
 *.bin binary
