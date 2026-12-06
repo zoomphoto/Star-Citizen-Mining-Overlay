@@ -77,6 +77,9 @@ param(
     [switch]$AttachExisting,
 
     [Parameter(ParameterSetName = "Release")]
+    [switch]$UploadOnly,
+
+    [Parameter(ParameterSetName = "Release")]
     [string]$Notes,
 
     [Parameter(ParameterSetName = "Release")]
@@ -272,20 +275,36 @@ function Publish-GitHubReleaseApi {
             $oldId = $existingByName[$file.Name]
             Write-Host "  Replacing existing asset $($file.Name)..." -ForegroundColor DarkYellow
             $delUrl = "https://api.github.com/repos/$OwnerRepo/releases/assets/$oldId"
-            Invoke-RestMethod -Method Delete -Uri $delUrl -Headers $apiHeaders | Out-Null
+            try {
+                Invoke-RestMethod -Method Delete -Uri $delUrl -Headers $apiHeaders | Out-Null
+            } catch {
+                $sc = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+                if ($sc -eq 403) {
+                    throw "GitHub returned 403 Forbidden deleting existing asset '$($file.Name)'. Your Personal Access Token needs 'Contents: Read and write' permission on '$OwnerRepo' (Fine-Grained PAT) or 'repo' scope (Classic PAT). Update your token in github.local.env, then re-run with -UploadOnly to upload without rebuilding."
+                }
+                throw
+            }
         }
 
         $sizeMb = [Math]::Round($file.Length / 1MB, 2)
         Write-Host "  Uploading $($file.Name) ($sizeMb MB)..." -ForegroundColor Cyan
         $encodedName = [Uri]::EscapeDataString($file.Name)
         $uploadUrl = "https://uploads.github.com/repos/$OwnerRepo/releases/$($release.id)/assets?name=$encodedName"
-        Invoke-RestMethod `
-            -Method Post `
-            -Uri $uploadUrl `
-            -Headers $apiHeaders `
-            -ContentType "application/octet-stream" `
-            -InFile $file.FullName `
-            -TimeoutSec 300 | Out-Null
+        try {
+            Invoke-RestMethod `
+                -Method Post `
+                -Uri $uploadUrl `
+                -Headers $apiHeaders `
+                -ContentType "application/octet-stream" `
+                -InFile $file.FullName `
+                -TimeoutSec 300 | Out-Null
+        } catch {
+            $sc = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            if ($sc -eq 403) {
+                throw "GitHub returned 403 Forbidden uploading '$($file.Name)'. Your Personal Access Token needs 'Contents: Read and write' permission on '$OwnerRepo' (Fine-Grained PAT) or 'repo' scope (Classic PAT). Update your token in github.local.env, then re-run with -UploadOnly to upload without rebuilding."
+            }
+            throw
+        }
     }
 
     return $release.html_url
@@ -465,7 +484,7 @@ Configure ONE of the following before uploading a release:
     }
 
     # Check WSL2 Linux toolchain upfront before starting slow builds
-    if ($BuildLinux -and -not $DryRun) {
+    if ($BuildLinux -and -not $DryRun -and -not $UploadOnly) {
         Write-Host "`n==> Checking WSL2 ($WslDistro) Linux build toolchain..." -ForegroundColor Cyan
         $wslCheck = @'
 set -e
@@ -522,7 +541,7 @@ Run this once to install them automatically:
     }
 
     # 1. Optional unit tests before modifying versions or compiling release builds
-    if (-not $SkipTest -and -not $AttachExisting) {
+    if (-not $SkipTest -and -not $AttachExisting -and -not $UploadOnly) {
         Invoke-Checked "Running workspace unit tests" {
             cargo test --workspace
         }
@@ -530,7 +549,7 @@ Run this once to install them automatically:
 
     # 2. Bump version files if target version differs (before building so --version matches!)
     $changedFiles = New-Object System.Collections.Generic.List[string]
-    if (-not $AttachExisting -and -not $NoUpload) {
+    if (-not $AttachExisting -and -not $NoUpload -and -not $UploadOnly) {
         $cargoChanged = Update-FileRegex `
             -Path $cargoTomlPath `
             -Pattern '(?m)(^\[workspace\.package\][\s\S]*?^version\s*=\s*")[^"]+(")' `
@@ -564,71 +583,81 @@ Run this once to install them automatically:
         }
     }
 
-    # Prepare clean output directories
-    if (Test-Path $releaseRoot) {
-        Remove-Item -Path $releaseRoot -Recurse -Force
-    }
-    New-Item -ItemType Directory -Force -Path $stageDir, $assetsDir | Out-Null
-
-    # 3. Build React/TypeScript frontend UI once (embedded by both Windows & Linux Tauri builds)
-    $uiDir = Join-Path $RepoRoot "ui"
-    if (-not $SkipUi) {
-        Push-Location $uiDir
-        try {
-            if (-not (Test-Path (Join-Path $uiDir "node_modules"))) {
-                Invoke-Checked "Installing UI dependencies (npm ci)" { npm ci }
-            }
-            Invoke-Checked "Building frontend UI bundle (ui/dist)" { npm run build }
-        } finally {
-            Pop-Location
+    if ($UploadOnly) {
+        if (-not (Test-Path $assetsDir)) {
+            throw "-UploadOnly specified, but $assetsDir does not exist. Run without -UploadOnly first."
         }
+        $existingFiles = @(Get-ChildItem -Path $assetsDir -File)
+        if ($existingFiles.Count -eq 0) {
+            throw "-UploadOnly specified, but no asset files were found in $assetsDir."
+        }
+        Write-Host "`n==> Reusing $($existingFiles.Count) pre-built asset(s) from dist\release-$Tag\assets\ (-UploadOnly)" -ForegroundColor Cyan
     } else {
-        if (-not (Test-Path (Join-Path $uiDir "dist\index.html"))) {
-            throw "-SkipUi specified, but ui\dist\index.html does not exist."
+        # Prepare clean output directories
+        if (Test-Path $releaseRoot) {
+            Remove-Item -Path $releaseRoot -Recurse -Force
         }
-        Write-Host "`n==> Skipping UI build (-SkipUi)" -ForegroundColor DarkGray
-    }
+        New-Item -ItemType Directory -Force -Path $stageDir, $assetsDir | Out-Null
 
-    # 4. Build & package Windows binary
-    if ($BuildWindows) {
-        $running = Get-Process -Name "sc-overlay" -ErrorAction SilentlyContinue
-        if ($running) {
-            Write-Host "`n==> Stopping running sc-overlay.exe instance(s)..." -ForegroundColor Yellow
-            $running | Stop-Process -Force
-            Start-Sleep -Milliseconds 400
-        }
-
-        Invoke-Checked "Building Windows release binary (x86_64-pc-windows-msvc)" {
-            cargo build --release --bin sc-overlay
-        }
-
-        $winExe = Join-Path $RepoRoot "target\release\sc-overlay.exe"
-        if (-not (Test-Path $winExe)) {
-            throw "Expected Windows release binary not found at $winExe"
-        }
-
-        $winVer = (& $winExe --version | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0) { throw "Windows binary smoke check failed." }
-        Write-Host "  Verified Windows binary: $winVer" -ForegroundColor Green
-
-        $winStage = Join-Path $stageDir "sc-overlay-windows-x86_64"
-        New-Item -ItemType Directory -Force -Path $winStage | Out-Null
-        Copy-Item $winExe, (Join-Path $RepoRoot "LICENSE"), (Join-Path $RepoRoot "THIRD-PARTY-NOTICES.md"), (Join-Path $RepoRoot "README.md") -Destination $winStage
-
-        Copy-Item $winExe -Destination (Join-Path $assetsDir "sc-overlay-$Tag-windows-x86_64.exe")
-        Compress-Archive -Path $winStage -DestinationPath (Join-Path $assetsDir "sc-overlay-$Tag-windows-x86_64.zip") -Force
-    }
-
-    # 5. Build & package Linux binary locally in WSL2
-    if ($BuildLinux) {
-        $wslRepoPath = (& wsl -d $WslDistro -- wslpath -u ($RepoRoot -replace '\\', '/')).Trim()
-        $wslAssetsPath = (& wsl -d $WslDistro -- wslpath -u ($assetsDir -replace '\\', '/')).Trim()
-        if ($LASTEXITCODE -ne 0 -or -not $wslRepoPath -or -not $wslAssetsPath) {
-            throw "Failed to resolve repo/assets paths in WSL2 distro '$WslDistro'."
+        # 3. Build React/TypeScript frontend UI once (embedded by both Windows & Linux Tauri builds)
+        $uiDir = Join-Path $RepoRoot "ui"
+        if (-not $SkipUi) {
+            Push-Location $uiDir
+            try {
+                if (-not (Test-Path (Join-Path $uiDir "node_modules"))) {
+                    Invoke-Checked "Installing UI dependencies (npm ci)" { npm ci }
+                }
+                Invoke-Checked "Building frontend UI bundle (ui/dist)" { npm run build }
+            } finally {
+                Pop-Location
+            }
+        } else {
+            if (-not (Test-Path (Join-Path $uiDir "dist\index.html"))) {
+                throw "-SkipUi specified, but ui\dist\index.html does not exist."
+            }
+            Write-Host "`n==> Skipping UI build (-SkipUi)" -ForegroundColor DarkGray
         }
 
-        Write-Host "`n==> Building Linux release binary in WSL2 ($WslDistro)..." -ForegroundColor Cyan
-        $linuxBuildScript = @"
+        # 4. Build & package Windows binary
+        if ($BuildWindows) {
+            $running = Get-Process -Name "sc-overlay" -ErrorAction SilentlyContinue
+            if ($running) {
+                Write-Host "`n==> Stopping running sc-overlay.exe instance(s)..." -ForegroundColor Yellow
+                $running | Stop-Process -Force
+                Start-Sleep -Milliseconds 400
+            }
+
+            Invoke-Checked "Building Windows release binary (x86_64-pc-windows-msvc)" {
+                cargo build --release --bin sc-overlay
+            }
+
+            $winExe = Join-Path $RepoRoot "target\release\sc-overlay.exe"
+            if (-not (Test-Path $winExe)) {
+                throw "Expected Windows release binary not found at $winExe"
+            }
+
+            $winVer = (& $winExe --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Windows binary smoke check failed." }
+            Write-Host "  Verified Windows binary: $winVer" -ForegroundColor Green
+
+            $winStage = Join-Path $stageDir "sc-overlay-windows-x86_64"
+            New-Item -ItemType Directory -Force -Path $winStage | Out-Null
+            Copy-Item $winExe, (Join-Path $RepoRoot "LICENSE"), (Join-Path $RepoRoot "THIRD-PARTY-NOTICES.md"), (Join-Path $RepoRoot "README.md") -Destination $winStage
+
+            Copy-Item $winExe -Destination (Join-Path $assetsDir "sc-overlay-$Tag-windows-x86_64.exe")
+            Compress-Archive -Path $winStage -DestinationPath (Join-Path $assetsDir "sc-overlay-$Tag-windows-x86_64.zip") -Force
+        }
+
+        # 5. Build & package Linux binary locally in WSL2
+        if ($BuildLinux) {
+            $wslRepoPath = (& wsl -d $WslDistro -- wslpath -u ($RepoRoot -replace '\\', '/')).Trim()
+            $wslAssetsPath = (& wsl -d $WslDistro -- wslpath -u ($assetsDir -replace '\\', '/')).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $wslRepoPath -or -not $wslAssetsPath) {
+                throw "Failed to resolve repo/assets paths in WSL2 distro '$WslDistro'."
+            }
+
+            Write-Host "`n==> Building Linux release binary in WSL2 ($WslDistro)..." -ForegroundColor Cyan
+            $linuxBuildScript = @"
 set -euo pipefail
 [ -f "`$HOME/.cargo/env" ] && source "`$HOME/.cargo/env"
 cd "$wslRepoPath"
@@ -656,24 +685,25 @@ chmod +x "`$BUNDLE/sc-overlay" "`$BUNDLE/packaging/linux/install-bazzite.sh"
 
 tar -czf "$wslAssetsPath/sc-overlay-$Tag-linux-x86_64.tar.gz" -C "`$STAGE_TMP" sc-overlay-linux-x86_64
 "@
-        Run-WslScript -Distro $WslDistro -ScriptContent $linuxBuildScript
-    }
+            Run-WslScript -Distro $WslDistro -ScriptContent $linuxBuildScript
+        }
 
-    # 6. Generate SHA256SUMS
-    $checksumName = "SHA256SUMS.txt"
-    if ($AttachExisting -and $LinuxOnly) {
-        $checksumName = "SHA256SUMS-linux.txt"
-    } elseif ($AttachExisting -and $WindowsOnly) {
-        $checksumName = "SHA256SUMS-windows.txt"
+        # 6. Generate SHA256SUMS
+        $checksumName = "SHA256SUMS.txt"
+        if ($AttachExisting -and $LinuxOnly) {
+            $checksumName = "SHA256SUMS-linux.txt"
+        } elseif ($AttachExisting -and $WindowsOnly) {
+            $checksumName = "SHA256SUMS-windows.txt"
+        }
+        Write-Host "`n==> Generating $checksumName..." -ForegroundColor Cyan
+        $hashLines = New-Object System.Collections.Generic.List[string]
+        foreach ($f in (Get-ChildItem -Path $assetsDir -File | Where-Object { $_.Name -notlike "SHA256SUMS*.txt" } | Sort-Object Name)) {
+            $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hashLines.Add("$h  $($f.Name)")
+        }
+        [System.IO.File]::WriteAllText((Join-Path $assetsDir $checksumName), ($hashLines -join "`n") + "`n", $Utf8NoBom)
+        foreach ($line in $hashLines) { Write-Host "  $line" -ForegroundColor DarkGray }
     }
-    Write-Host "`n==> Generating $checksumName..." -ForegroundColor Cyan
-    $hashLines = New-Object System.Collections.Generic.List[string]
-    foreach ($f in (Get-ChildItem -Path $assetsDir -File | Where-Object { $_.Name -notlike "SHA256SUMS*.txt" } | Sort-Object Name)) {
-        $h = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        $hashLines.Add("$h  $($f.Name)")
-    }
-    [System.IO.File]::WriteAllText((Join-Path $assetsDir $checksumName), ($hashLines -join "`n") + "`n", $Utf8NoBom)
-    foreach ($line in $hashLines) { Write-Host "  $line" -ForegroundColor DarkGray }
 
     if ($NoUpload) {
         $sw.Stop()
