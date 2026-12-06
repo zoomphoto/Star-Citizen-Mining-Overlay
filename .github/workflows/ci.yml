@@ -1,8 +1,7 @@
-name: Release Build & Publish
+name: Release Build & Publish (Manual)
 
+# Manual trigger only so normal pushes, PRs, and local tag releases use 0 Actions minutes.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:

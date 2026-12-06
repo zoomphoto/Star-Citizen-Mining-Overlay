@@ -1,5 +1,6 @@
 # Rust / Cargo build outputs
 /target/
+/dist/
 
 # TypeScript / Vite UI build outputs
 /ui/node_modules/
@@ -19,10 +20,12 @@
 
 # Local secrets & Firebase build config (NEVER commit to GitHub!)
 firebase.local.env
+github.local.env
 .env
 .env.*
 !.env.example
 !firebase.local.env.example
+!github.local.env.example
 google-services.json
 *firebase-adminsdk*.json
 *service-account*.json
